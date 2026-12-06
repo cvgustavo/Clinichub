@@ -5,7 +5,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 <!-- END:nextjs-agent-rules -->
 
 <!-- BEGIN:clinichub-deploy -->
-# DEPLOY PENDENTE (Clinichub — Fase 0: perfis de acesso)
+# DEPLOY PENDENTE (Clinichub — Fase 0: perfis de acesso + Integração Feegow)
 
 Há um deploy pendente neste repositório. Antes de qualquer mudança de código,
 leia e siga o checklist de `DEPLOY-PENDENTE.md` (raiz do repo). Regras:
