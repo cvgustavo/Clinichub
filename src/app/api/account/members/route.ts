@@ -16,6 +16,7 @@ import { NextResponse } from "next/server";
 
 import { getCurrentAccount, toErrorResponse } from "@/lib/auth/account";
 import { canManageMembers, isAccountRole } from "@/lib/auth/roles";
+import { isStaffRole } from "@/lib/auth/staff-roles";
 import type { AccountMember } from "@/types";
 import { getT } from "@/lib/i18n/translate";
 
@@ -27,6 +28,8 @@ interface ProfileRow {
   email: string | null;
   avatar_url: string | null;
   account_role: string;
+  staff_role: string | null;
+  assists_professional_id: string | null;
   created_at: string;
 }
 
@@ -38,7 +41,9 @@ export async function GET() {
     // the caller's, so this query is naturally account-scoped.
     const { data, error } = await ctx.supabase
       .from("profiles")
-      .select("user_id, full_name, email, avatar_url, account_role, created_at")
+      .select(
+        "user_id, full_name, email, avatar_url, account_role, staff_role, assists_professional_id, created_at",
+      )
       .eq("account_id", ctx.accountId)
       .order("created_at", { ascending: true });
 
@@ -53,10 +58,11 @@ export async function GET() {
     const canSeeEmails = canManageMembers(ctx.role);
 
     const members: AccountMember[] = (data as ProfileRow[]).flatMap((row) => {
-      // Defensive: the DB enum should never let an unknown role
-      // through, but if a migration ever broadens the enum without
+      // Defensive: the DB enums should never let an unknown role
+      // through, but if a migration ever broadens them without
       // updating TS, skip the row rather than crash the page.
       if (!isAccountRole(row.account_role)) return [];
+      if (row.staff_role !== null && !isStaffRole(row.staff_role)) return [];
       return [
         {
           user_id: row.user_id,
@@ -64,6 +70,8 @@ export async function GET() {
           email: canSeeEmails ? row.email : null,
           avatar_url: row.avatar_url,
           role: row.account_role,
+          staffRole: row.staff_role,
+          assistsProfessionalId: row.assists_professional_id,
           joined_at: row.created_at,
         },
       ];

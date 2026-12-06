@@ -67,6 +67,7 @@ import { RequireRole } from '@/components/auth/require-role';
 import { useAuth } from '@/hooks/use-auth';
 import { usePresence } from '@/hooks/use-presence';
 import type { AccountRole } from '@/lib/auth/roles';
+import type { StaffRole } from '@/lib/auth/staff-roles';
 import { presenceLabel, summarize } from '@/lib/presence';
 import {
   PRESENCE_DOT_CLASS,
@@ -82,12 +83,15 @@ interface Member {
   email: string | null;
   avatar_url: string | null;
   role: AccountRole;
+  staffRole: StaffRole | null;
+  assistsProfessionalId: string | null;
   joined_at: string;
 }
 
 interface Invitation {
   id: string;
   role: 'admin' | 'agent' | 'viewer';
+  staff_role: StaffRole | null;
   label: string | null;
   created_at: string;
   expires_at: string;
@@ -98,6 +102,17 @@ const EDITABLE_ROLES: { value: AccountRole }[] = [
   { value: 'admin' },
   { value: 'agent' },
   { value: 'viewer' },
+];
+
+// Clinical profiles offered in the staff role selector. 'none' is
+// the client-side sentinel for a CRM-only member — sent as `null`.
+const STAFF_OPTIONS: readonly { value: StaffRole | 'none' }[] = [
+  { value: 'receptionist' },
+  { value: 'practitioner' },
+  { value: 'assistant' },
+  { value: 'billing' },
+  { value: 'manager' },
+  { value: 'none' },
 ];
 
 // Per-role chip metadata (icon / label / colour) lives in the shared
@@ -127,6 +142,7 @@ function fmtExpiresIn(iso: string, t: (key: string, values?: Record<string, stri
 export function MembersTab() {
   const t = useTranslations('Settings.members');
   const tRoles = useTranslations('Settings.roles');
+  const tStaff = useTranslations('Settings.staffRoles');
   const { user, canManageMembers } = useAuth();
   const { getPresence, getRow, now } = usePresence();
 
@@ -222,6 +238,92 @@ export function MembersTab() {
         ),
       );
       console.error('[MembersTab] role change error:', err);
+      toast.error(t('networkError'));
+    } finally {
+      setPendingMemberAction(null);
+    }
+  }
+
+  async function handleStaffRoleChange(
+    member: Member,
+    next: StaffRole | 'none',
+    assistsProfessionalId?: string | null,
+  ) {
+    const nextStaffRole = next === 'none' ? null : next;
+    // An assist-link-only change (profile already assistant) must
+    // still round-trip, so the early return only fires when neither
+    // the profile nor the link changed.
+    const assistsChanged =
+      nextStaffRole === 'assistant' &&
+      assistsProfessionalId !== undefined &&
+      assistsProfessionalId !== member.assistsProfessionalId;
+    if (member.staffRole === nextStaffRole && !assistsChanged) return;
+    // Optimistic update, same revert contract as handleRoleChange.
+    const previous = member.staffRole;
+    setPendingMemberAction(member.user_id);
+    setMembers((prev) =>
+      prev.map((m) =>
+        m.user_id === member.user_id
+          ? {
+              ...m,
+              staffRole: nextStaffRole,
+              // Server clears the assist link for any non-assistant
+              // profile; mirror that locally. For assistants,
+              // explicit `null` clears the link while `undefined`
+              // means "not part of this change" — keep the current.
+              assistsProfessionalId:
+                nextStaffRole === 'assistant'
+                  ? assistsProfessionalId !== undefined
+                    ? assistsProfessionalId
+                    : m.assistsProfessionalId
+                  : null,
+            }
+          : m,
+      ),
+    );
+    try {
+      const res = await fetch(`/api/account/members/${member.user_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          staffRole: nextStaffRole,
+          ...(nextStaffRole === 'assistant'
+            ? { assistsProfessionalId: assistsProfessionalId ?? null }
+            : {}),
+        }),
+      });
+      if (!res.ok) {
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.user_id === member.user_id
+              ? {
+                  ...m,
+                  staffRole: previous,
+                  assistsProfessionalId: member.assistsProfessionalId,
+                }
+              : m,
+          ),
+        );
+        const payload = await res.json().catch(() => ({}));
+        toast.error(payload.error || tStaff('updateFailed'));
+        return;
+      }
+      toast.success(
+        tStaff('updatedToast', { name: member.full_name || t('unnamed') }),
+      );
+    } catch (err) {
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.user_id === member.user_id
+            ? {
+                ...m,
+                staffRole: previous,
+                assistsProfessionalId: member.assistsProfessionalId,
+              }
+            : m,
+        ),
+      );
+      console.error('[MembersTab] staff role change error:', err);
       toast.error(t('networkError'));
     } finally {
       setPendingMemberAction(null);
@@ -447,6 +549,90 @@ export function MembersTab() {
                       </span>
                     )}
 
+                    {/* Clinical profile. Admin+ edits it inline (the
+                        owner may edit their own too — the RPC allows
+                        self-service for owners only). Everyone else
+                        sees a read-only chip. */}
+                    {canManageMembers ? (
+                      <Select
+                        value={member.staffRole ?? 'none'}
+                        onValueChange={(v) =>
+                          v &&
+                          handleStaffRoleChange(
+                            member,
+                            v as StaffRole | 'none',
+                          )
+                        }
+                      >
+                        <SelectTrigger
+                          className="w-36 bg-muted border-border text-foreground"
+                          disabled={isBusy}
+                        >
+                          <SelectValue>
+                            {member.staffRole
+                              ? tStaff(member.staffRole)
+                              : tStaff('none')}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {STAFF_OPTIONS.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.value === 'none'
+                                ? tStaff('none')
+                                : tStaff(opt.value)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+                        {member.staffRole
+                          ? tStaff(member.staffRole)
+                          : tStaff('none')}
+                      </span>
+                    )}
+
+                    {/* Assist link — assistants only. */}
+                    {member.staffRole === 'assistant' && canManageMembers && (
+                      <Select
+                        value={member.assistsProfessionalId ?? 'all'}
+                        onValueChange={(v) =>
+                          v &&
+                          handleStaffRoleChange(
+                            member,
+                            'assistant',
+                            v === 'all' ? null : v,
+                          )
+                        }
+                      >
+                        <SelectTrigger
+                          className="w-36 bg-muted border-border text-foreground"
+                          disabled={isBusy}
+                        >
+                          <SelectValue>
+                            {member.assistsProfessionalId
+                              ? (members.find(
+                                  (m) =>
+                                    m.user_id === member.assistsProfessionalId,
+                                )?.full_name ?? tStaff('assistsLabel'))
+                              : tStaff('assistsAll')}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">
+                            {tStaff('assistsAll')}
+                          </SelectItem>
+                          {members
+                            .filter((m) => m.staffRole === 'practitioner')
+                            .map((p) => (
+                              <SelectItem key={p.user_id} value={p.user_id}>
+                                {p.full_name || t('unnamed')}
+                              </SelectItem>
+                            ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+
                     {/* Remove. Admin+ only; never on the owner row;
                         never on yourself. Pre-polish styling was
                         neutral-default + red-on-hover — the
@@ -530,6 +716,9 @@ export function MembersTab() {
                           >
                             <InviteRoleIcon className="size-3" />
                             {tRoles(inv.role)}
+                          </span>
+                          <span className="inline-flex items-center rounded-md border border-primary/40 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                            {inv.staff_role ? tStaff(inv.staff_role) : tStaff('none')}
                           </span>
                         </div>
                         <p className="mt-0.5 text-xs text-muted-foreground">

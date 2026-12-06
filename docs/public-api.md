@@ -50,6 +50,8 @@ it. Grant the minimum.
 | `conversations:read` | List and read conversations              |
 | `broadcasts:send`    | Launch broadcast campaigns               |
 | `webhooks:manage`    | Register and manage outbound webhooks    |
+| `feegow:read`        | Read Feegow agenda, slots, and catalogs  |
+| `feegow:write`       | Book, cancel, reschedule Feegow appointments |
 
 A key with **no scopes** still authenticates and can call
 `GET /api/v1/me` — useful for verifying a key works.
@@ -279,6 +281,85 @@ counted as `duplicates`. Response (202):
 Broadcast status + counts. Scope: `broadcasts:send`. `status` moves
 `sending` → `sent`; `delivered_count` / `read_count` keep climbing as
 Meta delivery webhooks arrive. `404` for another account's broadcast.
+
+## Feegow integration
+
+When the deployment has `FEEGOW_TOKEN` set, these endpoints expose the
+clinic agenda (Feegow public API). Every request is scoped to the key's
+account; catalogs and slots are cached in Supabase (TTL 24h / 15 min).
+Dates on the wire are `dd-mm-YYYY`, times `HH:MM:SS`, and `valor` is in
+**centavos** (`35000` = R$ 350,00; `plano=1` requires `valor: 0`).
+
+**Safety rules (enforced server-side):**
+
+- **No deletions.** There are no endpoints that delete patients,
+  appointments, or anything else in Feegow. Cancelling uses Feegow's
+  own reversible cancel (status flip) — the data stays in the clinic
+  records.
+- **No invented slots.** A booking only succeeds when its `horario`
+  exists in the grid Feegow returned for that professional, local, and
+  date. A 60-minute slot stays 60 minutes — there is no splitting or
+  fitting-in. Retroactive bookings are rejected before touching the API.
+- **Token errors.** When Feegow answers 401 (expired/revoked token) the
+  response envelope carries `code: feegow_token_expired` and the
+  dashboard shows an alert until the token is renewed and a request
+  succeeds again.
+
+### `GET /api/v1/feegow/health`
+
+Integration status: token configured, token expiry, and the account's
+Feegow settings (`local_id`, `unidade_id`, `canal_id`). Scope:
+`feegow:read`.
+
+### `GET /api/v1/feegow/catalog/{kind}`
+
+Lists a catalog. `kind` ∈ `professionals`, `specialties`, `procedures`,
+`statuses`, `motives`, `channels`, `units`, `locals`. Optional numeric
+filters (`ativo`, `unidade_id`, `especialidade_id`, `profissional_id`,
+`paciente_id`, `tipo_procedimento`, `tabela_id`) apply per kind. Scope:
+`feegow:read`.
+
+### `GET /api/v1/feegow/slots`
+
+Free slots for `procedimento_id` or `especialidade_id` between
+`data_start` and `data_end` (both required, `dd-mm-YYYY`). Optional:
+`profissional_id`, `unidade_id`, `convenio_id`. Returns one row per
+(professional, local, date) with the free times. Scope: `feegow:read`.
+
+### `POST /api/v1/feegow/patients`
+
+Ensure a patient exists (find-or-create). Body: `phone` (E.164 or
+digits), `nome` (required only when creating), `cpf` (11 digits),
+`data_nascimento` (`yyyy-mm-dd`), `genero` (`M`|`F`), `email`,
+`contact_id`. Returns `{ paciente_id, created }` — `201` when created,
+`200` when it already existed. Scope: `feegow:write`.
+
+### `GET /api/v1/feegow/appointments`
+
+Search the clinic agenda. Filters: `paciente_id`, `profissional_id`,
+`agendamento_id`, `data_start`, `data_end` (`dd-mm-YYYY`), `status_id`.
+Scope: `feegow:read`.
+
+### `POST /api/v1/feegow/appointments`
+
+Book an appointment. Body: `paciente_id`, `profissional_id`,
+`especialidade_id`, `procedimento_id`, `data` (`dd-mm-YYYY`),
+`horario` (`HH:MM:SS`), `valor` (centavos), `plano` (`0`|`1`), plus
+optional `local_id`, `convenio_id`, `convenio_plano_id`, `tabela_id`,
+`notas`, `celular`, `email`, `contact_id`. The `horario` must be one of
+the times in the Feegow slot grid for that professional/local/date (a
+`409 conflict` otherwise — also returned when the slot was just taken
+or the patient doesn't exist). Scope: `feegow:write`.
+
+### `POST /api/v1/feegow/appointments/{id}/cancel`
+
+Cancel. Body: `motivo_id` (required — see `catalog/motives`),
+`obs`. Scope: `feegow:write`.
+
+### `POST /api/v1/feegow/appointments/{id}/reschedule`
+
+Move to a new slot. Body: `motivo_id`, `data` (`dd-mm-YYYY`),
+`horario` (`HH:MM:SS`), `obs`. Scope: `feegow:write`.
 
 ## Pagination
 

@@ -38,7 +38,9 @@ other API call.
 
 That's **read-only** — the safe default. To let the assistant change
 data or send messages, add `"WACRM_ENABLE_WRITES": "true"` (and
-`"WACRM_ENABLE_BROADCASTS": "true"` for mass sends) to `env`.
+`"WACRM_ENABLE_BROADCASTS": "true"` for mass sends) to `env`. To expose
+the Feegow clinic-scheduling tools, add `"WACRM_ENABLE_FEEGOW": "true"`
+and grant the key `feegow:read` / `feegow:write` scopes.
 
 ## What it exposes
 
@@ -47,6 +49,9 @@ data or send messages, add `"WACRM_ENABLE_WRITES": "true"` (and
 - **Writes (opt-in):** send a message, create/update a contact.
 - **Broadcasts (opt-in):** launch a template broadcast — requires an
   explicit `confirm` and is marked destructive.
+- **Feegow (opt-in):** clinic agenda and patients — list catalogs,
+  check free slots, ensure a patient, book / cancel / reschedule
+  appointments (writes require the `feegow:write` scope on the key).
 
 ## Safety
 

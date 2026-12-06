@@ -1,16 +1,15 @@
 // ============================================================
 // /api/account/members/[userId]
 //
-//   PATCH  — change a member's role.   Admin+.
+//   PATCH  — change a member's role and/or clinical profile.
+//            Admin+.
 //   DELETE — remove a member.          Admin+.
 //
-// Both delegate to SECURITY DEFINER RPCs from migration 018:
-//   - set_member_role(p_user_id, p_new_role)
-//   - remove_account_member(p_user_id)
-//
-// The RPCs do the *real* authorisation work — caller must be
-// admin+, target must be in caller's account, target can't be the
-// owner, can't be self. The TS layer here only forwards the call
+// Role changes delegate to `set_member_role` (migration 018);
+// clinical profile changes delegate to `set_member_staff_role`
+// (migration 061). The RPCs do the *real* authorisation work —
+// caller must be admin+ (owner for self service), target must be
+// in caller's account. The TS layer here only forwards the call
 // and maps Postgres SQLSTATEs back to HTTP statuses.
 // ============================================================
 
@@ -19,6 +18,7 @@ import type { PostgrestError } from "@supabase/supabase-js";
 
 import { requireRole, toErrorResponse } from "@/lib/auth/account";
 import { isAccountRole } from "@/lib/auth/roles";
+import { isStaffRole } from "@/lib/auth/staff-roles";
 import {
   checkRateLimit,
   rateLimitResponse,
@@ -28,9 +28,10 @@ import { getT } from "@/lib/i18n/translate";
 
 const t = getT("Api");
 
-// Map known SQLSTATEs from the RPCs (see migration 018) onto HTTP
-// statuses. The `error.code` field is the SQLSTATE; the `message`
-// is the human-readable RAISE message we put in the migration.
+// Map known SQLSTATEs from the RPCs (see migrations 018/061) onto
+// HTTP statuses. The `error.code` field is the SQLSTATE; the
+// `message` is the human-readable RAISE message we put in the
+// migration.
 function rpcErrorToResponse(err: PostgrestError): NextResponse {
   if (err.code === "42501") {
     return NextResponse.json({ error: err.message }, { status: 403 });
@@ -53,7 +54,7 @@ export async function PATCH(
     const ctx = await requireRole("admin");
 
     const limit = checkRateLimit(
-      `admin:memberRole:${ctx.userId}`,
+      `admin:memberUpdate:${ctx.userId}`,
       RATE_LIMITS.adminAction,
     );
     if (!limit.success) return rateLimitResponse(limit);
@@ -61,35 +62,71 @@ export async function PATCH(
     const { userId } = await params;
 
     const body = (await request.json().catch(() => null)) as
-      | { role?: unknown }
+      | {
+          role?: unknown;
+          staffRole?: unknown;
+          assistsProfessionalId?: unknown;
+        }
       | null;
+
     const role = body?.role;
+    const hasStaffRole = body?.staffRole !== undefined;
+    const staffRole = body?.staffRole ?? null;
 
-    if (!isAccountRole(role)) {
-      return NextResponse.json(
-        { error: t('account.members.roleInvalid') },
-        { status: 400 },
-      );
+    // --- CRM role change (set_member_role) ---------------------
+    if (role !== undefined) {
+      if (!isAccountRole(role)) {
+        return NextResponse.json(
+          { error: t('account.members.roleInvalid') },
+          { status: 400 },
+        );
+      }
+
+      // The RPC blocks promotion to / demotion from owner, but
+      // surface the friendlier 400 before crossing the wire too.
+      if (role === "owner") {
+        return NextResponse.json(
+          {
+            error:
+              t('account.members.useTransferOwnership'),
+          },
+          { status: 400 },
+        );
+      }
+
+      const { error } = await ctx.supabase.rpc("set_member_role", {
+        p_user_id: userId,
+        p_new_role: role,
+      });
+
+      if (error) return rpcErrorToResponse(error);
     }
 
-    // The RPC blocks promotion to / demotion from owner, but
-    // surface the friendlier 400 before crossing the wire too.
-    if (role === "owner") {
-      return NextResponse.json(
-        {
-          error:
-            t('account.members.useTransferOwnership'),
-        },
-        { status: 400 },
-      );
+    // --- Clinical profile change (set_member_staff_role) --------
+    if (hasStaffRole) {
+      if (staffRole !== null && !isStaffRole(staffRole)) {
+        return NextResponse.json(
+          { error: t('account.members.staffRoleInvalid') },
+          { status: 400 },
+        );
+      }
+
+      let assistsProfessionalId: string | null = null;
+      if (body?.assistsProfessionalId !== undefined) {
+        assistsProfessionalId =
+          typeof body.assistsProfessionalId === "string"
+            ? body.assistsProfessionalId
+            : null;
+      }
+
+      const { error } = await ctx.supabase.rpc("set_member_staff_role", {
+        p_user_id: userId,
+        p_staff_role: staffRole,
+        p_assists_professional_id: assistsProfessionalId,
+      });
+
+      if (error) return rpcErrorToResponse(error);
     }
-
-    const { error } = await ctx.supabase.rpc("set_member_role", {
-      p_user_id: userId,
-      p_new_role: role,
-    });
-
-    if (error) return rpcErrorToResponse(error);
 
     return NextResponse.json({ ok: true });
   } catch (err) {

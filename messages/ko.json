@@ -70,6 +70,12 @@
     "errorBody": "계정 역할을 불러오지 못해 모든 작업이 읽기 전용으로 처리되며 변경 사항은 저장되지 않습니다. 연결을 확인한 후 다시 시도하세요.",
     "retry": "다시 시도"
   },
+  "FeegowToken": {
+    "expiredTitle": "Feegow 토큰이 만료되었거나 취소되었습니다",
+    "expiredBody": "예약이 차단되었습니다. Feegow Clinic에서 API 토큰을 갱신하고 FEEGOW_TOKEN을 업데이트한 다음 앱을 다시 시작하세요.",
+    "expiringTitle": "Feegow 토큰이 곧 만료됩니다",
+    "expiringBody": "Feegow 토큰은 {date}에 만료됩니다. 그 전에 Feegow Clinic에서 갱신하여 예약이 계속 작동하도록 하세요."
+  },
   "Dashboard": {
     "activityFeed": {
       "title": "최근 활동",
@@ -1667,7 +1673,7 @@
     },
     "invite": {
       "inviteCreated": "초대가 생성되었습니다",
-      "inviteCreatedDesc": "이 링크를 새 팀원과 공유하세요. <bold>{role}</bold> 역할로 가입(또는 로그인)해 계정에 합류할 수 있습니다. 링크는 <bold>{days}일</bold> 동안 유효합니다.",
+      "inviteCreatedDesc": "이 링크를 새 팀원과 공유하세요. <bold>{role}</bold> 역할 — 임상 프로필: <bold>{staffRole}</bold> — 으로 가입(또는 로그인)해 계정에 합류할 수 있습니다. 링크는 <bold>{days}일</bold> 동안 유효합니다.",
       "inviteLink": "초대 링크",
       "copy": "복사",
       "saveLinkNow": "지금 이 링크를 저장하세요.",
@@ -1679,6 +1685,7 @@
       "fallbackAccountName": "우리 wacrm 계정",
       "dialogDesc": "일회용 초대 링크를 생성합니다. WhatsApp, Slack 등 원하는 채널로 공유하세요 — 이메일 서비스가 필요하지 않습니다.",
       "roleLabel": "역할",
+      "staffRoleLabel": "임상 프로필 (Clinichub)",
       "validForLabel": "링크 유효 기간",
       "days1": "1일",
       "days7": "7일",
@@ -1856,6 +1863,24 @@
       "viewerHint": "앱 전체를 읽기 전용으로 열람",
       "owner": "소유자",
       "ownerHint": "계정과 결제에 대한 전체 권한"
+    },
+    "staffRoles": {
+      "receptionist": "접수원",
+      "receptionistHint": "환자 카드를 볼 수 있음; 의료 기록 없음",
+      "practitioner": "전문가",
+      "practitionerHint": "의료 기록 전체 접근",
+      "assistant": "어시스턴트",
+      "assistantHint": "의료 기록 접근",
+      "billing": "청구 담당",
+      "billingHint": "재무 접근; 의료 기록 없음",
+      "manager": "관리자",
+      "managerHint": "운영 접근; 의료 기록 없음",
+      "none": "CRM 전용",
+      "noneHint": "임상 프로필 없음",
+      "assistsLabel": "지원하는 전문가",
+      "assistsAll": "모든 환자",
+      "updateFailed": "임상 프로필을 업데이트할 수 없습니다",
+      "updatedToast": "{name}의 임상 프로필이 업데이트되었습니다"
     },
     "whatsapp": {
       "title": "WhatsApp 연결",
@@ -2819,6 +2844,7 @@
         "notFound": "초대를 찾을 수 없습니다",
         "loadFailed": "초대 목록을 불러오지 못했습니다",
         "roleInvalid": "역할은 admin, agent, viewer 중 하나여야 합니다",
+        "staffRoleInvalid": "프로필은 receptionist, practitioner, assistant, billing, manager 또는 null이어야 합니다",
         "labelTooLong": "라벨은 {max}자 이하여야 합니다",
         "createFailed": "초대를 생성하지 못했습니다"
       },
@@ -2826,6 +2852,7 @@
         "loadFailed": "팀원 목록을 불러오지 못했습니다",
         "updateFailed": "팀원을 업데이트하지 못했습니다",
         "roleInvalid": "역할은 owner, admin, agent, viewer 중 하나여야 합니다",
+        "staffRoleInvalid": "프로필은 receptionist, practitioner, assistant, billing, manager 또는 null이어야 합니다",
         "useTransferOwnership": "팀원을 소유자로 승격하려면 POST /api/account/transfer-ownership을 사용하세요"
       },
       "nameMustBeString": "이름은 문자열이어야 합니다",

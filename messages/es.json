@@ -70,6 +70,12 @@
     "errorBody": "El rol de tu cuenta no se cargó, así que toda acción se trata como de solo lectura y los cambios no se guardarán. Revisa tu conexión e inténtalo de nuevo.",
     "retry": "Reintentar"
   },
+  "FeegowToken": {
+    "expiredTitle": "Token de Feegow caducado o revocado",
+    "expiredBody": "Las citas están bloqueadas. Renueva el token de la API en Feegow Clinic, actualiza FEEGOW_TOKEN y reinicia la aplicación.",
+    "expiringTitle": "El token de Feegow caduca pronto",
+    "expiringBody": "El token de Feegow caduca el {date}. Renuévalo en Feegow Clinic antes para que las citas sigan funcionando."
+  },
   "Dashboard": {
     "activityFeed": {
       "title": "Actividad reciente",
@@ -1667,7 +1673,7 @@
     },
     "invite": {
       "inviteCreated": "Invitación creada",
-      "inviteCreatedDesc": "Comparte este enlace con tu nuevo compañero. Podrá registrarse (o iniciar sesión) y unirse a la cuenta como <bold>{role}</bold>. El enlace es válido por <bold>{days} {days, plural, =1 {día} other {días}}</bold>.",
+      "inviteCreatedDesc": "Comparte este enlace con tu nuevo compañero. Podrá registrarse (o iniciar sesión) y unirse a la cuenta como <bold>{role}</bold> — perfil clínico: <bold>{staffRole}</bold>. El enlace es válido por <bold>{days} {days, plural, =1 {día} other {días}}</bold>.",
       "inviteLink": "Enlace de invitación",
       "copy": "Copiar",
       "saveLinkNow": "Guarda este enlace ahora.",
@@ -1679,6 +1685,7 @@
       "fallbackAccountName": "nuestra cuenta de wacrm",
       "dialogDesc": "Genera un enlace de invitación de un solo uso. Compártelo por WhatsApp, Slack o el canal que prefieras; no se necesita servicio de correo.",
       "roleLabel": "Rol",
+      "staffRoleLabel": "Perfil en la clínica (Clinichub)",
       "validForLabel": "Enlace válido por",
       "days1": "1 día",
       "days7": "7 días",
@@ -1856,6 +1863,24 @@
       "viewerHint": "Solo lectura en toda la app",
       "owner": "Propietario",
       "ownerHint": "Control total de la cuenta y la facturación"
+    },
+    "staffRoles": {
+      "receptionist": "Recepcionista",
+      "receptionistHint": "Ve la ficha del paciente; sin acceso a la historia clínica",
+      "practitioner": "Profesional",
+      "practitionerHint": "Acceso total a la historia clínica",
+      "assistant": "Asistente",
+      "assistantHint": "Acceso a la historia clínica",
+      "billing": "Facturador",
+      "billingHint": "Acceso financiero; sin historia clínica",
+      "manager": "Gerente",
+      "managerHint": "Acceso operativo; sin historia clínica",
+      "none": "Solo CRM",
+      "noneHint": "Sin perfil clínico",
+      "assistsLabel": "Asiste al profesional",
+      "assistsAll": "Todos los pacientes",
+      "updateFailed": "No se pudo actualizar el perfil clínico",
+      "updatedToast": "Perfil clínico de {name} actualizado"
     },
     "whatsapp": {
       "title": "Conexión con WhatsApp",
@@ -2819,6 +2844,7 @@
         "notFound": "Invitación no encontrada",
         "loadFailed": "Error al cargar las invitaciones",
         "roleInvalid": "El rol debe ser admin, agent o viewer",
+        "staffRoleInvalid": "El perfil debe ser receptionist, practitioner, assistant, billing, manager o nulo",
         "labelTooLong": "La etiqueta debe tener {max} caracteres o menos",
         "createFailed": "Error al crear la invitación"
       },
@@ -2826,6 +2852,7 @@
         "loadFailed": "Error al cargar los miembros",
         "updateFailed": "Error al actualizar el miembro",
         "roleInvalid": "El rol debe ser owner, admin, agent o viewer",
+        "staffRoleInvalid": "El perfil debe ser receptionist, practitioner, assistant, billing, manager o nulo",
         "useTransferOwnership": "Usa POST /api/account/transfer-ownership para promover a un miembro a propietario"
       },
       "nameMustBeString": "El nombre debe ser un texto",

@@ -30,6 +30,33 @@ write guards:
 | `WACRM_API_KEY`           | yes      | An API key from the dashboard                                  |
 | `WACRM_ENABLE_WRITES`     | no       | `true` to expose contact writes + message sending             |
 | `WACRM_ENABLE_BROADCASTS` | no       | `true` to expose mass broadcasts (needs `WACRM_ENABLE_WRITES`) |
+| `WACRM_ENABLE_FEEGOW`     | no       | `true` to expose Feegow clinic-scheduling tools               |
+
+### Feegow scheduling tools
+
+Set `WACRM_ENABLE_FEEGOW=true` to register the Feegow tool group
+(agenda + pacientes da clínica). The API key must carry the
+`feegow:read` scope for read tools and `feegow:write` for booking,
+cancelling, and rescheduling — the wacrm instance enforces both.
+
+Tools: `feegow_health`, `feegow_list_catalog`, `feegow_get_available_slots`,
+`feegow_search_appointments`, `feegow_ensure_patient`,
+`feegow_create_appointment`, `feegow_cancel_appointment`,
+`feegow_reschedule_appointment`.
+
+Feegow conventions to keep in mind when driving these tools:
+
+- Dates are `dd-mm-YYYY`, times `HH:MM:SS` (24h).
+- `valor` is in **centavos** (`35000` = R$ 350,00) and must be `0`
+  when `plano=1` (convênio).
+- A `409 conflict` on booking means the slot was just taken — re-check
+  `feegow_get_available_slots` and offer alternatives; never retry the
+  same slot blindly.
+- Bookings are validated against the slot grid: the `horario` must be
+  exactly one of the times returned by `feegow_get_available_slots` for
+  that professional, local, and date. No slot splitting, no retroactive
+  bookings, and no deletes — cancels are Feegow's reversible status flip.
+
 
 ### Claude Desktop / Claude Code / Cursor
 

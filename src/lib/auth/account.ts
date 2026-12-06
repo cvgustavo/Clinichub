@@ -30,6 +30,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { createClient } from "@/lib/supabase/server";
 import { hasMinRole, isAccountRole, type AccountRole } from "./roles";
+import { isStaffRole, type StaffRole } from "./staff-roles";
 import { getT } from "@/lib/i18n/translate";
 
 const t = getT("LibErrors.auth");
@@ -90,6 +91,8 @@ export interface AccountContext {
   accountId: string;
   /** Caller's role within their account. */
   role: AccountRole;
+  /** Caller's clinical profile within their account. Null = CRM-only member. */
+  staffRole: StaffRole | null;
   /** Lightweight account meta — id + name. */
   account: { id: string; name: string };
 }
@@ -119,7 +122,7 @@ export async function getCurrentAccount(): Promise<AccountContext> {
 
   const { data, error } = await supabase
     .from("profiles")
-    .select("account_id, account_role")
+    .select("account_id, account_role, staff_role")
     .eq("user_id", user.id)
     .maybeSingle();
 
@@ -138,6 +141,17 @@ export async function getCurrentAccount(): Promise<AccountContext> {
     // migration that broadens the enum without updating TS would
     // hit this — surface it rather than silently widening.
     throw new ForbiddenError(`Unknown account role: ${data.account_role}`);
+  }
+  if (
+    data.staff_role !== null &&
+    data.staff_role !== undefined &&
+    !isStaffRole(data.staff_role)
+  ) {
+    // Same defensive guard as above for the clinical axis.
+    // `undefined` is tolerated: test doubles and pre-061 rows may
+    // simply omit the column; PostgREST always returns it (null
+    // for CRM-only members).
+    throw new ForbiddenError(`Unknown staff role: ${data.staff_role}`);
   }
 
   // Load the account with a plain point lookup by id rather than an
@@ -171,6 +185,7 @@ export async function getCurrentAccount(): Promise<AccountContext> {
     userId: user.id,
     accountId: data.account_id,
     role: data.account_role,
+    staffRole: data.staff_role ?? null,
     account: { id: account.id, name: account.name },
   };
 }

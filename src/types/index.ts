@@ -1,4 +1,5 @@
 import type { AccountRole } from "@/lib/auth/roles";
+import type { StaffRole } from "@/lib/auth/staff-roles";
 import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive";
 
 export type {
@@ -74,6 +75,14 @@ export interface AccountMember {
   email: string | null;
   avatar_url: string | null;
   role: AccountRole;
+  /**
+   * Clinical profile within the account (migration 061). Null =
+   * CRM-only member. Governs medical records / billing access,
+   * never the CRM itself.
+   */
+  staffRole: StaffRole | null;
+  /** Practitioner this member assists (assistants only). Null = all patients. */
+  assistsProfessionalId: string | null;
   joined_at: string;
 }
 
@@ -88,6 +97,8 @@ export interface AccountInvitation {
   account_id: string;
   /** Roles offered via invite — owner is never offered. */
   role: Exclude<AccountRole, "owner">;
+  /** Clinical profile offered via invite. Null = CRM-only member. */
+  staff_role: StaffRole | null;
   created_by_user_id: string | null;
   label: string | null;
   created_at: string;

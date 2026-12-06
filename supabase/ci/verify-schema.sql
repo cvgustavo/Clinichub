@@ -163,6 +163,53 @@ BEGIN
     RAISE EXCEPTION 'anon can execute dashboard_overview — migration 059 grants are wrong';
   END IF;
 
+  -- 061 (staff roles) — the clinical access axis. A typo'd guard
+  -- name or a silently-skipped column would leave the medical
+  -- records module (and everything that hangs its RLS on these
+  -- functions) with no door at all.
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'staff_role_enum') THEN
+    RAISE EXCEPTION 'public.staff_role_enum is missing — migration 061 did not apply';
+  END IF;
+  IF (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'profiles'
+      AND column_name IN ('staff_role', 'assists_professional_id')
+  ) <> 2 THEN
+    RAISE EXCEPTION
+      'profiles.staff_role/assists_professional_id are missing — migration 061 did not apply';
+  END IF;
+  IF to_regclass('public.audit_logs') IS NULL THEN
+    RAISE EXCEPTION 'public.audit_logs is missing — migration 061 did not apply';
+  END IF;
+  IF to_regprocedure('public.is_clinical_member(uuid)') IS NULL
+     OR to_regprocedure('public.can_view_billing(uuid)') IS NULL
+     OR to_regprocedure('public.can_manage_operations(uuid)') IS NULL THEN
+    RAISE EXCEPTION
+      'a clinical guard function is missing — migration 061 did not apply';
+  END IF;
+  IF has_function_privilege('anon', 'public.is_clinical_member(uuid)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.can_view_billing(uuid)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.can_manage_operations(uuid)', 'EXECUTE') THEN
+    RAISE EXCEPTION
+      'anon can execute a clinical guard function — migration 061 grants are wrong';
+  END IF;
+  IF (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'account_invitations'
+      AND column_name = 'staff_role'
+  ) <> 1 THEN
+    RAISE EXCEPTION
+      'account_invitations.staff_role is missing — migration 061 did not apply';
+  END IF;
+  IF to_regclass('public.feegow_patients') IS NULL
+     OR to_regclass('public.feegow_slots_cache') IS NULL
+     OR to_regclass('public.feegow_appointments') IS NULL
+     OR to_regclass('public.feegow_config') IS NULL
+     OR to_regclass('public.feegow_catalog_cache') IS NULL THEN
+    RAISE EXCEPTION
+      'a feegow table is missing — migration 062 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

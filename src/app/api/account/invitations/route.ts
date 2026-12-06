@@ -27,6 +27,7 @@ import {
   inviteUrl,
 } from "@/lib/auth/invitations";
 import { isAccountRole } from "@/lib/auth/roles";
+import { isStaffRole, type StaffRole } from "@/lib/auth/staff-roles";
 import {
   checkRateLimit,
   rateLimitResponse,
@@ -146,7 +147,7 @@ export async function GET() {
     const { data, error } = await ctx.supabase
       .from("account_invitations")
       .select(
-        "id, role, label, created_by_user_id, created_at, expires_at, accepted_at, accepted_by_user_id",
+        "id, role, staff_role, label, created_by_user_id, created_at, expires_at, accepted_at, accepted_by_user_id",
       )
       .eq("account_id", ctx.accountId)
       .is("accepted_at", null)
@@ -182,7 +183,12 @@ export async function POST(request: Request) {
     if (!limit.success) return rateLimitResponse(limit);
 
     const body = (await request.json().catch(() => null)) as
-      | { role?: unknown; expiresInDays?: unknown; label?: unknown }
+      | {
+          role?: unknown;
+          staffRole?: unknown;
+          expiresInDays?: unknown;
+          label?: unknown;
+        }
       | null;
 
     const role = body?.role;
@@ -195,6 +201,17 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+
+    // Clinical profile offered with the invite. Optional — null
+    // means a CRM-only member (no clinical profile).
+    const staffRoleRaw = body?.staffRole ?? null;
+    if (staffRoleRaw !== null && !isStaffRole(staffRoleRaw)) {
+      return NextResponse.json(
+        { error: t('account.invitations.staffRoleInvalid') },
+        { status: 400 },
+      );
+    }
+    const staffRole = staffRoleRaw as StaffRole | null;
 
     const expiresInDaysRaw = body?.expiresInDays;
     // `clampExpiryDays` tolerates undefined / NaN / negatives by
@@ -225,11 +242,12 @@ export async function POST(request: Request) {
         account_id: ctx.accountId,
         token_hash: hash,
         role,
+        staff_role: staffRole,
         created_by_user_id: ctx.userId,
         label,
         expires_at: expiresAt.toISOString(),
       })
-      .select("id, role, label, expires_at, created_at")
+      .select("id, role, staff_role, label, expires_at, created_at")
       .single();
 
     if (error || !data) {

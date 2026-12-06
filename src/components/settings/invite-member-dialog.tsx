@@ -39,7 +39,31 @@ import {
 import { useTranslations } from 'next-intl';
 import { useAuth } from '@/hooks/use-auth';
 
+import type { StaffRole } from '@/lib/auth/staff-roles';
+
 type InviteRole = 'admin' | 'agent' | 'viewer';
+
+// Staff roles offered at invite time. 'none' is the client-side
+// sentinel for "CRM-only member" — sent as `null` on the wire.
+type StaffRoleHintKey =
+  | 'receptionistHint'
+  | 'practitionerHint'
+  | 'assistantHint'
+  | 'billingHint'
+  | 'managerHint'
+  | 'noneHint';
+
+const STAFF_ROLE_OPTIONS: readonly {
+  value: StaffRole | 'none';
+  hintKey: StaffRoleHintKey;
+}[] = [
+  { value: 'receptionist', hintKey: 'receptionistHint' },
+  { value: 'practitioner', hintKey: 'practitionerHint' },
+  { value: 'assistant', hintKey: 'assistantHint' },
+  { value: 'billing', hintKey: 'billingHint' },
+  { value: 'manager', hintKey: 'managerHint' },
+  { value: 'none', hintKey: 'noneHint' },
+];
 
 interface InviteMemberDialogProps {
   open: boolean;
@@ -63,6 +87,7 @@ const MAX_LABEL_LEN = 80;
 interface CreatedInvite {
   url: string;
   role: InviteRole;
+  staffRole: StaffRole | 'none';
   expiresInDays: number;
   /** Snapshotted at creation time so a later account rename can't
    *  retroactively change the wa.me message text on the result step. */
@@ -76,8 +101,10 @@ export function InviteMemberDialog({
 }: InviteMemberDialogProps) {
   const t = useTranslations('Settings.invite');
   const tRoles = useTranslations('Settings.roles');
+  const tStaff = useTranslations('Settings.staffRoles');
   const { account } = useAuth();
   const [role, setRole] = useState<InviteRole>('agent');
+  const [staffRole, setStaffRole] = useState<StaffRole | 'none'>('receptionist');
   const [expiry, setExpiry] = useState<string>('7');
   const [label, setLabel] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -85,6 +112,7 @@ export function InviteMemberDialog({
 
   function reset() {
     setRole('agent');
+    setStaffRole('receptionist');
     setExpiry('7');
     setLabel('');
     setResult(null);
@@ -110,6 +138,7 @@ export function InviteMemberDialog({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           role,
+          staffRole: staffRole === 'none' ? null : staffRole,
           expiresInDays: Number(expiry),
           label: trimmedLabel || undefined,
         }),
@@ -129,6 +158,7 @@ export function InviteMemberDialog({
       setResult({
         url: data.url,
         role,
+        staffRole,
         expiresInDays: data.expiresInDays,
         // Snapshot the account name into the result so the wa.me
         // share message has team context. Falls back to a generic
@@ -191,6 +221,7 @@ export function InviteMemberDialog({
               <DialogDescription className="text-muted-foreground">
                 {t.rich('inviteCreatedDesc', {
                   role: tRoles(result.role),
+                  staffRole: tStaff(result.staffRole),
                   days: result.expiresInDays,
                   bold: (chunks: React.ReactNode) => <strong>{chunks}</strong>
                 })}
@@ -284,6 +315,33 @@ export function InviteMemberDialog({
                 </Select>
                 <p className="text-xs text-muted-foreground">
                   {tRoles(`${role}Hint` as 'adminHint' | 'agentHint' | 'viewerHint')}
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-muted-foreground">{t('staffRoleLabel')}</Label>
+                <Select
+                  value={staffRole}
+                  onValueChange={(v) => v && setStaffRole(v as StaffRole | 'none')}
+                >
+                  <SelectTrigger className="w-full bg-muted border-border text-foreground">
+                    <SelectValue>
+                      {staffRole === 'none' ? tStaff('none') : tStaff(staffRole)}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {STAFF_ROLE_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.value === 'none' ? tStaff('none') : tStaff(opt.value)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  {tStaff(
+                    (STAFF_ROLE_OPTIONS.find((o) => o.value === staffRole)
+                      ?.hintKey ?? 'noneHint'),
+                  )}
                 </p>
               </div>
 

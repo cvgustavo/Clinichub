@@ -70,6 +70,12 @@
     "errorBody": "Your account role did not load, so every action is treated as read-only and changes will not save. Check your connection and try again.",
     "retry": "Retry"
   },
+  "FeegowToken": {
+    "expiredTitle": "Feegow token expired or revoked",
+    "expiredBody": "Appointment booking is blocked. Renew the API token in Feegow Clinic, update FEEGOW_TOKEN, and restart the app.",
+    "expiringTitle": "Feegow token expires soon",
+    "expiringBody": "The Feegow token expires on {date}. Renew it in Feegow Clinic before then to keep appointments working."
+  },
   "Dashboard": {
     "activityFeed": {
       "title": "Recent Activity",
@@ -1667,7 +1673,7 @@
     },
     "invite": {
       "inviteCreated": "Invite created",
-      "inviteCreatedDesc": "Share this link with your new teammate. They'll be able to sign up (or sign in) and join the account as <bold>{role}</bold>. The link is valid for <bold>{days} {days, plural, =1 {day} other {days}}</bold>.",
+      "inviteCreatedDesc": "Share this link with your new teammate. They'll be able to sign up (or sign in) and join the account as <bold>{role}</bold> — clinical profile: <bold>{staffRole}</bold>. The link is valid for <bold>{days} {days, plural, =1 {day} other {days}}</bold>.",
       "inviteLink": "Invite link",
       "copy": "Copy",
       "saveLinkNow": "Save this link now.",
@@ -1679,6 +1685,7 @@
       "fallbackAccountName": "our wacrm account",
       "dialogDesc": "Generate a one-time invite link. Share it via WhatsApp, Slack, or any channel you like — no email service required.",
       "roleLabel": "Role",
+      "staffRoleLabel": "Clinical profile (Clinichub)",
       "validForLabel": "Link valid for",
       "days1": "1 day",
       "days7": "7 days",
@@ -1856,6 +1863,24 @@
       "viewerHint": "Read-only across the app",
       "owner": "Owner",
       "ownerHint": "Full control over account and billing"
+    },
+    "staffRoles": {
+      "receptionist": "Receptionist",
+      "receptionistHint": "Sees the patient card; no medical records",
+      "practitioner": "Professional",
+      "practitionerHint": "Full access to medical records",
+      "assistant": "Assistant",
+      "assistantHint": "Access to medical records",
+      "billing": "Billing",
+      "billingHint": "Financial access; no medical records",
+      "manager": "Manager",
+      "managerHint": "Operational access; no medical records",
+      "none": "CRM only",
+      "noneHint": "No clinical profile",
+      "assistsLabel": "Assists professional",
+      "assistsAll": "All patients",
+      "updateFailed": "Could not update the clinical profile",
+      "updatedToast": "Clinical profile updated for {name}"
     },
     "whatsapp": {
       "title": "WhatsApp connection",
@@ -2819,6 +2844,7 @@
         "notFound": "Invitation not found",
         "loadFailed": "Failed to load invitations",
         "roleInvalid": "'role' must be one of admin, agent, viewer",
+        "staffRoleInvalid": "'staffRole' must be one of receptionist, practitioner, assistant, billing, manager, or null",
         "labelTooLong": "Label must be {max} characters or fewer",
         "createFailed": "Failed to create invitation"
       },
@@ -2826,6 +2852,7 @@
         "loadFailed": "Failed to load members",
         "updateFailed": "Failed to update member",
         "roleInvalid": "'role' must be one of owner, admin, agent, viewer",
+        "staffRoleInvalid": "'staffRole' must be one of receptionist, practitioner, assistant, billing, manager, or null",
         "useTransferOwnership": "Use POST /api/account/transfer-ownership to promote a member to owner"
       },
       "nameMustBeString": "'name' must be a string",
