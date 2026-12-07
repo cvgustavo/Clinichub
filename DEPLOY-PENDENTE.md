@@ -12,15 +12,10 @@
 
 ## 🚨 ORDEM CRÍTICA
 
-**Migrations no Supabase ANTES do código na VM.**
-
-- As migrations **061 (staff roles) e 062 (feegow) já foram aplicadas** no Supabase de
-  produção — nada a fazer por elas.
-- **063 (ai_reply_queue):** o código novo do AI (webhook + `/api/ai-reply/cron`) chama as
-  funções `upsert_ai_reply_row` / `claim_ai_reply_row` e a tabela `ai_reply_queue`. Subir o
-  app sem a 063 = erro no `upsert_ai_reply_row` a cada mensagem recebida (auto-reply
-  silenciosamente nunca responde — o log mostra `[ai reply queue] upsert failed`).
-  **Aplicar a 063 antes do rebuild da VM.**
+**Todas as migrations já foram aplicadas em produção** (`kjnpcrgfvwqyfpxmxioi`):
+061 (staff roles), 062 (feegow), **063 (ai_reply_queue), 064 (ai_router_escalation) e
+065 (feegow_reminders)** — `supabase db push` concluído em 07/12/2026. Nada mais a aplicar
+no banco; se algo subir fora de ordem daqui em diante, é só código.
 
 **`FEEGOW_TOKEN` no `.env.local` da VM antes (ou junto) do rebuild** — sem ele, toda rota
 `/api/v1/feegow` responde `503 unavailable` e o alerta de token não tem o que mostrar.
@@ -35,20 +30,27 @@ reiniciar o app.
 ### 0. Código (local) — ✅ validado nesta sessão (Fase 0 + Feegow + Fase AI)
 
 - [x] `npm run typecheck` sem erros
-- [x] `npm test` verde — **1786/1786** (a Fase AI adicionou `reply-queue.test.ts` com
-  cobertura de debounce/claim/stall; `redeem-invitation-migration.test.ts` cobre a 063)
+- [x] `npm test` verde — **1812/1812** (Fase AI completa: fila de debounce, router de
+  agentes, console do staff com modo de teste, escalonamento e crons)
 - [x] `npm run lint` — 0 erros (40 warnings pré-existentes, fora do escopo deste deploy)
 - [x] `npm run build` (produção) passou
 - [ ] Commits no `origin/main` (Fase 0 + Feegow já commitados; **Fase AI a commitar**)
 - [ ] CI verde no GitHub Actions (lint → typecheck → test → build + replay das migrations) —
   conferir em Actions
 
-### 1. Supabase produção — ✅ FEITO (Fase 0 + Feegow)
+### 1. Supabase produção — ✅ FEITO (todas as migrations aplicadas)
 
-- [x] Migrations **061 + 062 aplicadas** em produção (`kjnpcrgfvwqyfpxmxioi`)
+- [x] Migrations **061 + 062** aplicadas (Fase 0 + Feegow)
 - [x] Backfill `staff_role = 'practitioner'` para o dono conferido
-
-(A 063 da Fase AI ainda NÃO foi aplicada — ver seção 6 abaixo.)
+- [x] Migrations **063 + 064 + 065** aplicadas em 07/12/2026 (`supabase db push` concluído)
+- [ ] (Opcional, 1 min) Conferir no SQL Editor:
+  ```sql
+  select to_regclass('public.ai_reply_queue');
+  select column_name from information_schema.columns where table_name = 'ai_configs'
+    and column_name in ('system_prompt_paciente_antigo','handoff_courtesy_message','escalation_notify_phones');
+  select column_name from information_schema.columns where table_name = 'feegow_appointments'
+    and column_name in ('reminder_sent_at','nps_sent_at');
+  ```
 
 ### 2. VM DigitalOcean (rebuild — Fase 0 + Feegow)
 
@@ -118,21 +120,8 @@ reiniciar o app.
 
 **Somente após os itens 2–5 acima estarem verdes.**
 
-- [ ] **Migrations 063 + 064 + 065 no Supabase (ANTES do rebuild da VM):**
-  ```bash
-  supabase db push --remote --dry-run   # conferir o que vai subir
-  supabase db push --remote
-  ```
-  Verificação (SQL Editor):
-  ```sql
-  select to_regclass('public.ai_reply_queue');               -- não NULL
-  select has_function_privilege('service_role','public.upsert_ai_reply_row(uuid,uuid,uuid,uuid,text,timestamptz)','EXECUTE'); -- true
-  select has_function_privilege('service_role','public.claim_ai_reply_row(uuid,timestamptz)','EXECUTE');                     -- true
-  select column_name from information_schema.columns where table_name = 'ai_configs'
-    and column_name in ('system_prompt_paciente_antigo','handoff_courtesy_message','escalation_notify_phones');              -- 3 linhas
-  select column_name from information_schema.columns where table_name = 'feegow_appointments'
-    and column_name in ('reminder_sent_at','nps_sent_at');                                                                  -- 2 linhas
-  ```
+- [x] **Migrations 063 + 064 + 065 aplicadas** em produção (07/12/2026 — `supabase db push`
+  concluído; verificação opcional na seção 1)
 - [ ] **Código na VM:** `git pull origin main` + rebuild (mesmo comando do item 2)
 - [ ] **Env na VM:** `grep AI_REPLY_DEBOUNCE_MS .env.local` → `3000` (ausente = default 3000, mas explicitar é melhor; `0` desligaria o debounce)
 - [ ] **Crontab:** +3 linhas (mesmo segredo das outras):
@@ -143,8 +132,9 @@ reiniciar o app.
   ```
   Testes: cada `curl -i -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/...` → 200 (401/503 = segredo errado/ausente). O feegow-reminders responde `{"confirmed_sent":N,"nps_sent":N}`; o ai-analyst `{"reports_sent":N}`.
 - [ ] **Grok via API na UI:**
-  - `console.x.ai` → criar API key (⚠️ a assinatura Superheavy Legacy do Grok Bot **não cobre** a API — pay-per-token separado; confirmar billing)
-  - Settings → AI Assistant → Provider **OpenAI-compatible** → Base URL `https://api.x.ai/v1` → Model `grok-4.7` (ou o modelo atual da console) → colar a key
+  - ✅ API key da xAI **já criada** no `console.x.ai` e guardada no `.env.local` local
+    (variável `XAI_API_KEY` — o app não lê essa variável; ela é só o cofre para colar aqui)
+  - Settings → AI Assistant → Provider **OpenAI-compatible** → Base URL `https://api.x.ai/v1` → Model `grok-4.7` (ou o modelo atual da console) → colar a key do `XAI_API_KEY` local
   - Auto-reply ON, cap 4–6 por conversa, agente de handoff
   - **Contexto do negócio:** recepcionista (identidade, tom, guardrails — estrutura do `02-estrutura-agente.md`)
   - **Prompt do paciente antigo:** persona de remarcações/medicações/acompanhamento (estrutura do `03-prompt-recepcionista-paciente-antigo.md`)
