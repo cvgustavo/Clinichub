@@ -1,5 +1,10 @@
 # ⚠️ DEPLOY PENDENTE — Fase 0 (perfis de acesso) + Integração Feegow + Fase AI (Grok + debounce)
 
+> **Atualização 07/12/2026 (VM):** código `206bca4` publicado em `crm.biomednutrologia.com.br`
+> (PM2 `wacrm`, sem Docker). Crons das 5 rotas instalados e testados (200 com segredo, 401 sem).
+> **Ainda falta:** `FEEGOW_TOKEN` no `.env.local` da VM (não está nesta máquina nem na VM — copiar do
+> Mac e `pm2 restart wacrm`) e os smoke tests de UI/WhatsApp (seções 4, 5 e 6). Não apagar este arquivo.
+>
 > **Este arquivo existe para lembrar o deploy PENDENTE (3 frentes: Fase 0 RBAC + Integração Feegow + Fase AI).**
 > Ele é referenciado no `AGENTS.md`, então toda sessão do OpenCode o vê.
 > **Só sai daqui quando TODOS os itens abaixo forem concluídos — e deve ser apagado manualmente**
@@ -34,7 +39,7 @@ reiniciar o app.
   agentes, console do staff com modo de teste, escalonamento e crons)
 - [x] `npm run lint` — 0 erros (40 warnings pré-existentes, fora do escopo deste deploy)
 - [x] `npm run build` (produção) passou
-- [ ] Commits no `origin/main` (Fase 0 + Feegow já commitados; **Fase AI a commitar**)
+- [x] Commits no `origin/main` (Fase 0 + Feegow + Fase AI em `206bca4`)
 - [ ] CI verde no GitHub Actions (lint → typecheck → test → build + replay das migrations) —
   conferir em Actions
 
@@ -54,33 +59,22 @@ reiniciar o app.
 
 ### 2. VM DigitalOcean (rebuild — Fase 0 + Feegow)
 
-- [ ] `ssh usuario@ip-da-vm` → `cd /caminho/do/clinichub`
-- [ ] `git pull origin main`
+- [x] SSH → `/home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br` (usuário `biomednutrologia-crm`, PM2, sem Docker)
+- [x] `git pull` — já estava em `206bca4` (`origin/main`)
 - [ ] Env na VM — conferir que TODOS existem no `.env.local` da VM:
   ```bash
   grep -E "NEXT_PUBLIC_APP_LOCALE|FEEGOW_TOKEN|AUTOMATION_CRON_SECRET" .env.local
   ```
-  - `NEXT_PUBLIC_APP_LOCALE=pt` (i18n é build-time — o rebuild já aplica as novas chaves `FeegowToken`)
-  - **`FEEGOW_TOKEN=` com o JWT do Feegow** (o mesmo que está no `.env.local` local; sem ele = 503)
+  - [x] `NEXT_PUBLIC_APP_LOCALE=pt` (i18n é build-time — o rebuild de 07/12 já aplica as novas chaves)
+  - [ ] **`FEEGOW_TOKEN=` com o JWT do Feegow** — AUSENTE na VM e no `.env.local` deste Windows. Copiar do Mac, colar na VM e `pm2 restart wacrm` (não precisa rebuild; é runtime). Sem ele, `/api/v1/feegow` autenticado responde 503.
   - ⚠️ O token Feegow **vence em 2027-03-06** — anotar para rotacionar (o alerta da UI avisa 30 dias antes)
-- [ ] Rebuild (Docker):
-  ```bash
-  docker compose --env-file .env.local up --build -d
-  docker compose logs -f app     # conferir subida sem erro; Ctrl+C para sair
-  curl -sf http://localhost:3000 | head -c 200
-  ```
-  (sem Docker: `npm ci && npm run build && pm2 restart <app>`)
-- [ ] App respondendo 200
+- [x] Rebuild em 07/12/2026: `npm run build` + `pm2 restart wacrm` (package-lock não mudou desde 17/11, `npm ci` dispensado). App em `http://127.0.0.1:3000` responde 307; público `https://crm.biomednutrologia.com.br` responde 307.
 
 ### 3. Cron na VM (Fase 0 + Feegow)
 
-- [ ] Segredo existe: `grep AUTOMATION_CRON_SECRET .env.local`
-- [ ] `crontab -l` contém as duas linhas (a cada 1 min, com o segredo REAL e o domínio REAL):
-  ```
-  * * * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/automations/cron >/dev/null
-  * * * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/flows/cron >/dev/null
-  ```
-- [ ] Teste: `curl -i -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/automations/cron` → `200/202` (401/503 = segredo errado/ausente)
+- [x] Segredo criado em 07/12/2026 no `.env.local` da VM (`AUTOMATION_CRON_SECRET`; não estava definido — o endpoint respondia 503)
+- [x] `crontab -l` do usuário `biomednutrologia-crm` tem as linhas (domínio `https://crm.biomednutrologia.com.br`, fuso `America/Fortaleza`), incluindo as 3 da Fase AI (seção 6)
+- [x] Teste em 07/12/2026: com segredo → `200` (`{"processed":0,"expired":0,"requeued":0}`); sem segredo → `401`
 
 ### 4. Smoke test em produção — Fase 0 (RBAC)
 
@@ -122,9 +116,9 @@ reiniciar o app.
 
 - [x] **Migrations 063 + 064 + 065 aplicadas** em produção (07/12/2026 — `supabase db push`
   concluído; verificação opcional na seção 1)
-- [ ] **Código na VM:** `git pull origin main` + rebuild (mesmo comando do item 2)
-- [ ] **Env na VM:** `grep AI_REPLY_DEBOUNCE_MS .env.local` → `3000` (ausente = default 3000, mas explicitar é melhor; `0` desligaria o debounce)
-- [ ] **Crontab:** +3 linhas (mesmo segredo das outras):
+- [x] **Código na VM:** `206bca4` no ar desde 07/12/2026 (`pm2 restart wacrm`)
+- [x] **Env na VM:** `AI_REPLY_DEBOUNCE_MS=3000`
+- [x] **Crontab:** +3 linhas instaladas (mesmo segredo). Testes locais em 07/12/2026: `/api/ai-reply/cron` → `{"processed":0,"requeued":0}`; `/api/feegow-reminders/cron` → `{"confirmed_sent":0,"nps_sent":0}`; `/api/ai-analyst/cron` → `{"reports_sent":0}`. Sem segredo, `/api/ai-reply/cron` público responde 401.
   ```
   * * * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/ai-reply/cron >/dev/null
   0 9,13,17 * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/feegow-reminders/cron >/dev/null
