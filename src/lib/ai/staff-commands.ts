@@ -16,9 +16,22 @@
 import { supabaseAdmin } from './admin-client'
 import { engineSendText } from '@/lib/flows/meta-send'
 import { searchAppointments } from '@/lib/feegow/service'
+import { feegowClient } from '@/lib/feegow/client'
+import type { FeegowAppointment } from '@/lib/feegow/types'
 import { findExistingContact } from '@/lib/contacts/dedupe'
 import { addContactTags } from '@/lib/api/v1/contacts'
 import { normalizePhone } from '@/lib/whatsapp/phone-utils'
+
+/**
+ * Agenda que o console do staff mostra. Nesta fase é só o Dr. Gustavo
+ * (Feegow: GUSTAVO CAVALCANTE- NUTROLOGO). Outros profissionais misturam
+ * horários no mesmo minuto. Override: FEEGOW_AGENDA_PROFISSIONAL_ID.
+ */
+const AGENDA_PROFISSIONAL_ID = Number(
+  process.env.FEEGOW_AGENDA_PROFISSIONAL_ID || 5249
+)
+/** Desmarcado / cancelado — não entra na grade que a recepção vê. */
+const CANCELLED_STATUS_IDS = new Set([11, 16, 22])
 
 export const STAFF_TAG = 'staff'
 export const ESCALATED_TAG = 'escalado_humano'
@@ -268,6 +281,42 @@ export async function buildAttendanceReport(
   return lines.join('\n')
 }
 
+async function loadAgendaPage(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  dataStart: string,
+  dataEnd: string
+): Promise<FeegowAppointment[]> {
+  const all: FeegowAppointment[] = []
+  for (let start = 0; start < 400; start += 50) {
+    const page = await searchAppointments(db, accountId, {
+      profissional_id: AGENDA_PROFISSIONAL_ID,
+      data_start: dataStart,
+      data_end: dataEnd,
+      start,
+      offset: 50,
+    })
+    all.push(...page)
+    if (page.length < 50) break
+  }
+  return all.filter((a) => !CANCELLED_STATUS_IDS.has(a.status_id ?? -1))
+}
+
+async function roomNames(): Promise<Map<number, string>> {
+  try {
+    const locals = await feegowClient.listLocals()
+    return new Map(locals.map((l) => [l.id, l.local]))
+  } catch (err) {
+    console.warn('[staff commands] room lookup failed:', err)
+    return new Map()
+  }
+}
+
+function agendaSortKey(a: FeegowAppointment): string {
+  const [dd, mm, yyyy] = (a.data ?? '').split('-')
+  return `${yyyy}-${mm}-${dd} ${a.horario ?? ''}`
+}
+
 async function buildWeekAgenda(
   db: ReturnType<typeof supabaseAdmin>,
   accountId: string
@@ -276,23 +325,25 @@ async function buildWeekAgenda(
   const end = new Date(today)
   end.setDate(end.getDate() + 7)
 
-  let appointments
+  let appointments: FeegowAppointment[]
   try {
-    appointments = await searchAppointments(db, accountId, {
-      data_start: toDdMmYyyy(today),
-      data_end: toDdMmYyyy(end),
-    })
+    appointments = await loadAgendaPage(
+      db,
+      accountId,
+      toDdMmYyyy(today),
+      toDdMmYyyy(end)
+    )
   } catch (err) {
     console.error('[staff commands] agenda lookup failed:', err)
     return '❌ Agenda indisponível agora (falha ao consultar o Feegow). Tente mais tarde.'
   }
 
   if (appointments.length === 0) {
-    return '🗓️ *Agenda da semana* — nenhuma consulta agendada de hoje a +7 dias.'
+    return '🗓️ *Agenda da semana* — nenhuma consulta do Dr. Gustavo de hoje a +7 dias.'
   }
 
-  // Patient names from the local cache (best-effort — the Feegow search
-  // payload doesn't carry names).
+  // A busca do Feegow não traz o nome. O cache local cobre os pacientes
+  // já sincronizados; o que faltar continua como "paciente <id>".
   const patientIds = [
     ...new Set(
       appointments
@@ -308,22 +359,24 @@ async function buildWeekAgenda(
       .eq('account_id', accountId)
       .in('paciente_id', patientIds)
     names = new Map(
-      (rows ?? []).map((r) => [
-        r.paciente_id as number,
-        (r.nome_completo as string | null) ?? `paciente ${r.paciente_id}`,
-      ])
+      (rows ?? [])
+        .filter((r) => r.nome_completo)
+        .map((r) => [r.paciente_id as number, r.nome_completo as string])
     )
   }
 
+  const rooms = await roomNames()
   const sorted = [...appointments].sort((a, b) =>
-    `${a.data} ${a.horario}`.localeCompare(`${b.data} ${b.horario}`)
+    agendaSortKey(a).localeCompare(agendaSortKey(b))
   )
-  const lines = ['🗓️ *Agenda da semana* (hoje → +7 dias)', '']
+  const lines = ['🗓️ *Agenda do Dr. Gustavo* (hoje → +7 dias)', '']
   for (const a of sorted) {
     const horario = (a.horario ?? '').slice(0, 5)
-    lines.push(
-      `• ${a.data} às ${horario} — ${names.get(a.paciente_id) ?? `paciente ${a.paciente_id}`}`
-    )
+    const name = names.get(a.paciente_id) ?? `paciente ${a.paciente_id}`
+    const room = a.local_id != null ? rooms.get(a.local_id) : undefined
+    const encaixe = a.encaixe === true ? ' (encaixe)' : ''
+    const where = room ? ` · ${room}` : ''
+    lines.push(`• ${a.data} às ${horario} — ${name}${encaixe}${where}`)
   }
   return lines.join('\n')
 }

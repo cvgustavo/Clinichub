@@ -669,6 +669,8 @@ export interface SearchAppointmentsInput {
   /** dd-mm-YYYY */
   data_end?: string;
   status_id?: string;
+  start?: number;
+  offset?: number;
 }
 
 /** Busca na Feegow e espelha no log local (upsert por agendamento_id). */
@@ -687,6 +689,8 @@ export async function searchAppointments(
       profissional_id: input.profissional_id,
       status_id: input.status_id,
       list_procedures: 1,
+      start: input.start,
+      offset: input.offset,
     })
   );
 

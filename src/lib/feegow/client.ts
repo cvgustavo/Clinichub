@@ -369,6 +369,9 @@ export const feegowClient = {
     procedimento_id?: number;
     status_id?: string;
     list_procedures?: 0 | 1;
+    /** Paginação usada quando list_procedures=1 (páginas de 50). */
+    start?: number;
+    offset?: number;
   }): Promise<FeegowAppointment[]> {
     const res = await feegowRequest<FeegowAppointment[]>('/appoints/search', {
       query: { ...params, list_procedures: params.list_procedures ?? 1 },

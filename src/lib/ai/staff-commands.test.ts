@@ -43,6 +43,14 @@ vi.mock('@/lib/feegow/service', () => ({
   searchAppointments: h.searchAppointments,
 }))
 
+vi.mock('@/lib/feegow/client', () => ({
+  feegowClient: {
+    listLocals: vi.fn().mockResolvedValue([
+      { id: 1, local: 'CONSULTORIO 1 (BIOMED CLINICA)', unidade_id: 0 },
+    ]),
+  },
+}))
+
 vi.mock('@/lib/contacts/dedupe', () => ({
   findExistingContact: h.findExistingContact,
 }))
@@ -266,7 +274,13 @@ describe('handleStaffCommand', () => {
 
   it('formats the week agenda with patient names', async () => {
     h.searchAppointments.mockResolvedValue([
-      { agendamento_id: 1, data: '08-12-2026', horario: '09:00:00', paciente_id: 77 },
+      {
+        agendamento_id: 1,
+        data: '08-12-2026',
+        horario: '09:00:00',
+        paciente_id: 77,
+        local_id: 1,
+      },
       { agendamento_id: 2, data: '08-12-2026', horario: '10:30:00', paciente_id: 88 },
     ])
     h.state.patientNameRows = [
@@ -278,7 +292,13 @@ describe('handleStaffCommand', () => {
 
     const reply = lastReply()?.text ?? ''
     expect(reply).toContain('08-12-2026 às 09:00 — Maria Silva')
+    expect(reply).toContain('CONSULTORIO 1')
     expect(reply).toContain('08-12-2026 às 10:30 — paciente 88')
+    expect(h.searchAppointments).toHaveBeenCalledWith(
+      expect.anything(),
+      'acct-1',
+      expect.objectContaining({ profissional_id: 5249 })
+    )
   })
 
   it('answers gracefully when the agenda lookup fails', async () => {
