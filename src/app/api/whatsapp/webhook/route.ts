@@ -21,7 +21,7 @@ import {
 import { readCappedBody } from '@/lib/whatsapp/webhook-body'
 import { resumeAwaitingReply, runAutomationsForTrigger } from '@/lib/automations/engine'
 import { dispatchInboundToFlows } from '@/lib/flows/engine'
-import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
+import { enqueueAiReply } from '@/lib/ai/reply-queue'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import {
   applyBroadcastRecipientStatus,
@@ -320,6 +320,11 @@ function metaTimestampToIso(timestamp: string): string | null {
 async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
   if (!body.entry) return
 
+  // Fast-path promises from `enqueueAiReply`, collected across every
+  // message in this POST and awaited at the end (see the comment above
+  // the `Promise.allSettled` call).
+  const aiFastPaths: Promise<void>[] = []
+
   for (const entry of body.entry) {
     for (const change of entry.changes) {
       // Template-lifecycle events (status / quality / components
@@ -416,11 +421,20 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           // Default ON: the column is NOT NULL DEFAULT TRUE, but a row
           // read before migration 039 lands would have it undefined,
           // and losing attachments is the failure mode worth avoiding.
-          config.mirror_inbound_media !== false
+          config.mirror_inbound_media !== false,
+          aiFastPaths
         )
       }
     }
   }
+
+  // AI auto-reply fast-paths run their debounce timer concurrently with
+  // the message loop above — collecting them here (instead of awaiting
+  // inside processMessage) lets a burst of messages in one POST enqueue
+  // every part before the first reply fires, so the sliding window
+  // collapses the burst into one generation. Still awaited inside
+  // `after()` so the runtime keeps them alive (see issue #301).
+  await Promise.allSettled(aiFastPaths)
 }
 
 async function handleStatusUpdate(
@@ -603,7 +617,10 @@ async function processMessage(
   accessToken: string,
   // Per-account opt-out for the inbound-media mirror (migration 039).
   // See parseMessageContent for what it turns off.
-  mirrorMedia: boolean
+  mirrorMedia: boolean,
+  // Collector for the AI auto-reply fast-path promises; owned by
+  // `processWebhook`, which awaits them after the message loop.
+  aiFastPaths: Promise<void>[]
 ) {
   // Phone number OR business-scoped user ID — Meta sends only the
   // latter for a sender who has adopted a WhatsApp username (#519).
@@ -927,21 +944,28 @@ async function processMessage(
     }).catch((err) => console.error('[automations] dispatch failed:', err))
   }
 
-  // AI auto-reply. Runs only for plain-text inbound the deterministic
-  // flow runner did NOT consume (flows win over the LLM), and only when
-  // the account has enabled it. Awaited inside `after()` (same reason as
-  // the webhook dispatch below); `dispatchInboundToAiReply` owns its
-  // eligibility gates + try/catch and never throws.
+  // AI auto-reply (debounced). Runs only for plain-text inbound the
+  // deterministic flow runner did NOT consume (flows win over the LLM),
+  // and only when the account has enabled it. `enqueueAiReply` slides
+  // the per-conversation debounce row and owns its try/catch; the
+  // returned fast-path promise is pushed to `aiFastPaths` (not awaited
+  // here) so a burst of messages in one POST enqueues every part before
+  // the first reply fires — see processWebhook's collection comment.
   if (!contentConsumed && !interactiveReplyId && inboundText.trim()) {
-    await dispatchInboundToAiReply({
-      accountId,
-      conversationId: conversation.id,
-      contactId: contactRecord.id,
-      configOwnerUserId,
-      // Lets the bot show "typing…" (and mark the message read) while
-      // the reply is generated.
-      inboundMessageId: message.id,
-    })
+    aiFastPaths.push(
+      enqueueAiReply({
+        accountId,
+        conversationId: conversation.id,
+        contactId: contactRecord.id,
+        configOwnerUserId,
+        // Lets the bot show "typing…" (and mark the message read) while
+        // the debounce window + generation run.
+        inboundMessageId: message.id,
+        // Needed by the staff command console (contacts tagged `staff`
+        // never reach the LLM).
+        text: inboundText,
+      })
+    )
   }
 
   // message.received webhook (public API). Awaited — not fire-and-forget

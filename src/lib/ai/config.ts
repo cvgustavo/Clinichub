@@ -8,6 +8,9 @@ interface AiConfigRow {
   base_url: string | null
   api_key: string
   system_prompt: string | null
+  system_prompt_paciente_antigo: string | null
+  handoff_courtesy_message: string | null
+  escalation_notify_phones: string | null
   is_active: boolean
   auto_reply_enabled: boolean
   auto_reply_max_per_conversation: number
@@ -16,7 +19,7 @@ interface AiConfigRow {
 }
 
 const CONFIG_COLUMNS =
-  'provider, model, base_url, api_key, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, embeddings_api_key'
+  'provider, model, base_url, api_key, system_prompt, system_prompt_paciente_antigo, handoff_courtesy_message, escalation_notify_phones, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, embeddings_api_key'
 
 /**
  * Load and decrypt the account's AI config for *use* (draft or
@@ -76,12 +79,29 @@ export async function loadAiConfig(
     baseUrl: row.base_url,
     apiKey: decrypt(row.api_key),
     systemPrompt: row.system_prompt,
+    systemPromptReturning: row.system_prompt_paciente_antigo,
+    handoffCourtesyMessage: row.handoff_courtesy_message,
+    escalationNotifyPhones: parseNotifyPhones(row.escalation_notify_phones),
     isActive: row.is_active,
     autoReplyEnabled: row.auto_reply_enabled,
     autoReplyMaxPerConversation: row.auto_reply_max_per_conversation,
     handoffAgentId: row.handoff_agent_id,
     embeddingsApiKey,
   }
+}
+
+/**
+ * Normalize the escalation notification list: comma-separated digits
+ * in storage → trimmed list of digit-only phones (empty entries and
+ * non-digits dropped). Never throws — a malformed value just yields
+ * fewer (or no) numbers.
+ */
+export function parseNotifyPhones(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  return raw
+    .split(',')
+    .map((p) => p.replace(/\D/g, ''))
+    .filter((p) => p.length >= 10 && p.length <= 15)
 }
 
 /**

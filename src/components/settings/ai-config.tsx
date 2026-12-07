@@ -72,6 +72,9 @@ export function AiConfig() {
   const [embeddingsKeyEdited, setEmbeddingsKeyEdited] = useState(false);
   const [hasStoredEmbeddingsKey, setHasStoredEmbeddingsKey] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
+  const [systemPromptReturning, setSystemPromptReturning] = useState('');
+  const [handoffCourtesyMessage, setHandoffCourtesyMessage] = useState('');
+  const [escalationNotifyPhones, setEscalationNotifyPhones] = useState('');
   const [isActive, setIsActive] = useState(false);
   const [autoReplyEnabled, setAutoReplyEnabled] = useState(false);
   const [maxPerConversation, setMaxPerConversation] = useState(3);
@@ -100,6 +103,9 @@ export function AiConfig() {
         setModel(data.model);
         setBaseUrl(data.base_url ?? '');
         setSystemPrompt(data.system_prompt ?? '');
+        setSystemPromptReturning(data.system_prompt_paciente_antigo ?? '');
+        setHandoffCourtesyMessage(data.handoff_courtesy_message ?? '');
+        setEscalationNotifyPhones(data.escalation_notify_phones ?? '');
         setIsActive(data.is_active);
         setAutoReplyEnabled(data.auto_reply_enabled);
         setMaxPerConversation(data.auto_reply_max_per_conversation ?? 3);
@@ -153,6 +159,9 @@ export function AiConfig() {
     api_key: keyPayload(),
     embeddings_api_key: embeddingsKeyPayload(),
     system_prompt: systemPrompt.trim() || null,
+    system_prompt_paciente_antigo: systemPromptReturning.trim() || null,
+    handoff_courtesy_message: handoffCourtesyMessage.trim() || null,
+    escalation_notify_phones: escalationNotifyPhones.trim() || null,
     is_active: isActive,
     auto_reply_enabled: autoReplyEnabled,
     auto_reply_max_per_conversation: maxPerConversation,
@@ -235,6 +244,9 @@ export function AiConfig() {
         setIsActive(false);
         setAutoReplyEnabled(false);
         setSystemPrompt('');
+        setSystemPromptReturning('');
+        setHandoffCourtesyMessage('');
+        setEscalationNotifyPhones('');
         setHandoffAgentId('');
       } else {
         const data = await res.json();
@@ -434,6 +446,60 @@ export function AiConfig() {
                 rows={5}
                 disabled={disabled}
               />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="ai-prompt-returning">
+                {t('returningPrompt')}{' '}
+                <span className="font-normal text-muted-foreground">
+                  {t('returningPromptOptional')}
+                </span>
+              </Label>
+              <Textarea
+                id="ai-prompt-returning"
+                value={systemPromptReturning}
+                onChange={(e) => setSystemPromptReturning(e.target.value)}
+                placeholder={t('returningPromptPlaceholder')}
+                rows={4}
+                disabled={disabled}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="ai-courtesy">
+                {t('handoffCourtesy')}{' '}
+                <span className="font-normal text-muted-foreground">
+                  {t('handoffCourtesyOptional')}
+                </span>
+              </Label>
+              <Textarea
+                id="ai-courtesy"
+                value={handoffCourtesyMessage}
+                onChange={(e) => setHandoffCourtesyMessage(e.target.value)}
+                placeholder={t('handoffCourtesyPlaceholder')}
+                rows={2}
+                disabled={disabled}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="ai-escalation-phones">
+                {t('escalationPhones')}{' '}
+                <span className="font-normal text-muted-foreground">
+                  {t('escalationPhonesOptional')}
+                </span>
+              </Label>
+              <Input
+                id="ai-escalation-phones"
+                value={escalationNotifyPhones}
+                onChange={(e) => setEscalationNotifyPhones(e.target.value)}
+                placeholder={t('escalationPhonesPlaceholder')}
+                disabled={disabled}
+                autoComplete="off"
+              />
+              <p className="text-xs text-muted-foreground">
+                {t('escalationPhonesHint')}
+              </p>
             </div>
 
             <div className="flex items-center justify-between gap-4 rounded-md border border-border p-3">

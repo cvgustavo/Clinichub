@@ -1,0 +1,921 @@
+// ============================================================
+// Debounced AI auto-reply queue.
+//
+// Every inbound message that passes the bot's eligibility gates is
+// upserted as one pending `ai_reply_queue` row per conversation whose
+// `run_at` slides forward by the debounce window (`aiReplyDebounceMs`,
+// default 3000 ms) — so a burst of rapid-fire messages (the classic
+// "typed in parts" pattern) collapses into a single generation that
+// sees the whole burst as context.
+//
+// Exactly one worker runs a row:
+//   - the inline fast-path, right inside the inbound webhook's
+//     `after()` block (low latency — the reply lands ~debounce +
+//     model time after the last message), or
+//   - the /api/ai-reply/cron pinger, which drains rows the fast-path
+//     could not (process died mid-wait, lost claim race, etc.).
+// The atomic claim (`claim_ai_reply_row`) serializes generations per
+// conversation — never two concurrent generations for one thread.
+//
+// Durability semantics mirror `automation_pending_executions`:
+// at-least-once processing (a row claimed but abandoned by a dead
+// process is requeued by the pinger), best-effort send (any error
+// drops the reply and the inbound stays in the inbox for a human).
+// ============================================================
+
+import { supabaseAdmin } from './admin-client'
+import { loadAiConfig } from './config'
+import { buildConversationContext } from './context'
+import { retrieveKnowledge } from './knowledge'
+import { generateReply } from './generate'
+import { buildSystemPrompt, aiReplyDebounceMs } from './defaults'
+import { buildHandoffSummary } from './handoff'
+import { logAiUsage } from './usage'
+import { latestUserMessage } from './query'
+import {
+  engineSendText,
+  loadAccountMetaCredentials,
+} from '@/lib/flows/meta-send'
+import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
+import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
+import { resolveConversationByPhone } from '@/lib/whatsapp/resolve-conversation'
+import { sendMessageToConversation } from '@/lib/whatsapp/send-message'
+import { addContactTags } from '@/lib/api/v1/contacts'
+import { normalizePhone } from '@/lib/whatsapp/phone-utils'
+import {
+  isStaffContact,
+  handleStaffCommand,
+  loadContactTagNames,
+  testModeFromTagNames,
+  looksLikeCommand,
+  STAFF_TAG,
+  ESCALATED_TAG,
+  RETURNING_TAG,
+  NEW_PATIENT_TAG,
+} from './staff-commands'
+
+export interface EnqueueAiReplyArgs {
+  /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
+  accountId: string
+  conversationId: string
+  contactId: string
+  /** The account's WhatsApp config owner, used for the outbound send's
+   *  audit columns (mirrors how the flow runner passes it through). */
+  configOwnerUserId: string
+  /** Meta's wamid of the customer message that (re)scheduled the row.
+   *  Used for the typing indicator and the newer-inbound abort. */
+  inboundMessageId: string
+  /** The customer's message text — needed by the staff command console
+   *  and kept here so the webhook passes everything in one object. */
+  text: string
+}
+
+export interface AiReplyQueueRow {
+  id: string
+  account_id: string
+  conversation_id: string
+  contact_id: string
+  config_owner_user_id: string
+  inbound_message_id: string
+  status: 'pending' | 'processing'
+  run_at: string
+  claimed_at: string | null
+}
+
+const ROW_SELECT =
+  'id, account_id, conversation_id, contact_id, config_owner_user_id, inbound_message_id, status, run_at, claimed_at'
+
+/** Rows drained per cron invocation (mirrors the automations pinger). */
+export const DRAIN_BATCH_LIMIT = 50
+
+/** A row claimed but not finished within this window is requeued. */
+export const STALLED_CLAIM_MS = 2 * 60 * 1000
+
+/** How often the inline fast-path re-attempts a failed claim. */
+export const FAST_PATH_CLAIM_RETRY_MS = 5000
+
+/** Total window the inline fast-path keeps retrying before giving up
+ *  and leaving the row for the cron pinger. */
+export const FAST_PATH_CLAIM_RETRY_WINDOW_MS = 20000
+
+/**
+ * Enqueue an inbound message for the debounced AI auto-reply, then run
+ * the inline fast-path. Never throws — the inbound webhook's `after()`
+ * block awaits this, and a failing or slow LLM call must not affect the
+ * webhook's 200 OK to Meta.
+ *
+ * Eligibility gates run here (cheap, pre-queue) AND again inside
+ * `runQueuedReply` (authoritative, at generation time — a human agent
+ * may have been assigned while the row waited out the debounce).
+ */
+export async function enqueueAiReply(args: EnqueueAiReplyArgs): Promise<void> {
+  const {
+    accountId,
+    conversationId,
+    contactId,
+    configOwnerUserId,
+    inboundMessageId,
+    text,
+  } = args
+
+  try {
+    const db = supabaseAdmin()
+
+    // Staff console first — contacts tagged `staff` never reach the LLM,
+    // EXCEPT during a bot test (`!teste_paciente_novo` /
+    // `!teste_paciente_antigo`): then plain messages flow through the
+    // normal pipeline as if the staff member were a patient, while
+    // command-looking messages still hit the console (`!finalizar_teste`
+    // ends the session).
+    if (await isStaffContact(db, accountId, contactId)) {
+      const tagNames = await loadContactTagNames(db, contactId)
+      const testMode = testModeFromTagNames(tagNames)
+      if (!testMode || looksLikeCommand(text)) {
+        await handleStaffCommand({
+          accountId,
+          contactId,
+          conversationId,
+          configOwnerUserId,
+          text,
+        })
+        return
+      }
+    }
+
+    // NPS guard: a bare 0–10 answer to the NPS question is a survey
+    // score, not a question — let it land in the inbox for the humans
+    // instead of having the bot reply to "9".
+    if (
+      /^(10|[0-9])$/.test(text.trim()) &&
+      (await lastBotMessageIsNps(db, conversationId))
+    ) {
+      return
+    }
+
+    const config = await loadAiConfig(db, accountId)
+    if (!config || !config.autoReplyEnabled) return
+
+    // Deterministic, user-configured responders win over the LLM — the
+    // caller already excludes messages a Flow consumed. Message-level
+    // automations (`new_message_received` / `keyword_match`) are
+    // dispatched independently for this same inbound and may send their
+    // own reply, so if the account has any active one we stand down to
+    // avoid double-texting the customer. (Relationship triggers like
+    // `first_inbound_message` don't count — they're not per-message
+    // auto-responders.)
+    const { data: autoResponders } = await db
+      .from('automations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('is_active', true)
+      .in('trigger_type', ['new_message_received', 'keyword_match'])
+      .limit(1)
+    if (autoResponders && autoResponders.length > 0) return
+
+    const { data: conv, error: convErr } = await db
+      .from('conversations')
+      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
+      .eq('id', conversationId)
+      .maybeSingle()
+    if (convErr || !conv) return
+    if (conv.assigned_agent_id) return // a human owns this thread
+    if (conv.ai_autoreply_disabled) return // handed off / turned off here
+    // Cheap early-out; the authoritative cap check is the atomic claim
+    // below (this read can race a concurrent inbound).
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+
+    // Typing indicator up front — it has to hide the debounce window,
+    // not just the model call. Strictly best-effort: Meta clears the
+    // indicator after 25 s or when the reply lands, whichever is first.
+    await showTypingIndicator(db, accountId, inboundMessageId)
+
+    const runAt = Date.now() + aiReplyDebounceMs()
+    const { data: rowId, error: upsertErr } = await db.rpc(
+      'upsert_ai_reply_row',
+      {
+        p_account_id: accountId,
+        p_conversation_id: conversationId,
+        p_contact_id: contactId,
+        p_config_owner_user_id: configOwnerUserId,
+        p_inbound_message_id: inboundMessageId,
+        p_run_at: new Date(runAt).toISOString(),
+      }
+    )
+    if (upsertErr || !rowId) {
+      console.error('[ai reply queue] upsert failed:', upsertErr)
+      return
+    }
+
+    // Fast-path: wait out the debounce and try to claim. A newer
+    // message slides `run_at` forward, so the claim guard (run_at <=
+    // now) hands the burst to the newest claimant; anything left over
+    // is drained by the cron pinger.
+    await runInlineFastPath(rowId as string, runAt)
+  } catch (err) {
+    console.error('[ai auto-reply] enqueue failed:', err)
+  }
+}
+
+/**
+ * The low-latency path: wait until the row is due, claim it, and run
+ * the generation — all inside the inbound webhook's `after()` block
+ * (bounded by the route's maxDuration). A failed claim is re-examined
+ * with bounded retries:
+ *   - row gone            → someone else already handled the burst
+ *   - run_at slid forward → a newer message owns the burst; give up
+ *   - another row of the same conversation is processing → wait and
+ *     retry (that generation may abort, leaving the burst to us)
+ * Anything still pending when the retry window closes is left for the
+ * cron pinger — durability never depends on this in-process path.
+ */
+export async function runInlineFastPath(
+  rowId: string,
+  runAt: number
+): Promise<void> {
+  const waitMs = Math.max(0, runAt - Date.now())
+  if (waitMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs))
+  }
+
+  const deadline = Date.now() + FAST_PATH_CLAIM_RETRY_WINDOW_MS
+  for (;;) {
+    const { data: claimed } = await supabaseAdmin().rpc('claim_ai_reply_row', {
+      p_row_id: rowId,
+      p_now: new Date().toISOString(),
+    })
+    if (claimed) {
+      await runClaimedRow(rowId)
+      return
+    }
+
+    const row = await fetchQueueRow(rowId)
+    if (!row) return // handled elsewhere (claimed + deleted), or cascade-removed
+    if (row.status === 'pending' && new Date(row.run_at).getTime() > Date.now()) {
+      return // a newer message slid the debounce — it owns the burst
+    }
+    if (Date.now() >= deadline) return // leave it pending for the pinger
+    await new Promise((resolve) => setTimeout(resolve, FAST_PATH_CLAIM_RETRY_MS))
+  }
+}
+
+/**
+ * Drain due pending rows (`run_at <= now`). Called by the cron pinger;
+ * the claim is the serialization lock, so overlapping invocations or a
+ * concurrent fast-path can't double-process a row. Returns the number
+ * of rows attempted.
+ */
+export async function drainDueAiReplies(
+  limit = DRAIN_BATCH_LIMIT
+): Promise<number> {
+  const db = supabaseAdmin()
+  const now = new Date().toISOString()
+  const { data: due, error } = await db
+    .from('ai_reply_queue')
+    .select(ROW_SELECT)
+    .eq('status', 'pending')
+    .lte('run_at', now)
+    .order('run_at', { ascending: true })
+    .limit(limit)
+
+  if (error) {
+    console.error('[ai reply queue] drain select failed:', error)
+    return 0
+  }
+  if (!due || due.length === 0) return 0
+
+  let processed = 0
+  for (const row of due as AiReplyQueueRow[]) {
+    const { data: claimed } = await db.rpc('claim_ai_reply_row', {
+      p_row_id: row.id,
+      p_now: new Date().toISOString(),
+    })
+    if (!claimed) continue
+    await runClaimedRow(row.id)
+    processed++
+  }
+  return processed
+}
+
+/**
+ * Requeue rows stuck in 'processing' past the stall threshold — the
+ * owner process died between claim and completion. A processing row
+ * whose conversation already has a *newer* pending row is dropped
+ * instead: the newer row owns the burst (and re-queuing both would
+ * violate the one-pending-per-conversation unique index).
+ */
+export async function requeueStalledAiReplies(
+  now = new Date()
+): Promise<number> {
+  const db = supabaseAdmin()
+  const cutoff = new Date(now.getTime() - STALLED_CLAIM_MS).toISOString()
+
+  const { data: stalled, error } = await db
+    .from('ai_reply_queue')
+    .select('id, conversation_id')
+    .eq('status', 'processing')
+    .lt('claimed_at', cutoff)
+    .limit(50)
+
+  if (error) {
+    console.error('[ai reply queue] stalled select failed:', error)
+    return 0
+  }
+  if (!stalled || stalled.length === 0) return 0
+
+  let requeued = 0
+  for (const row of stalled as { id: string; conversation_id: string }[]) {
+    const { data: pending } = await db
+      .from('ai_reply_queue')
+      .select('id')
+      .eq('conversation_id', row.conversation_id)
+      .eq('status', 'pending')
+      .limit(1)
+    if (pending && pending.length > 0) {
+      await db.from('ai_reply_queue').delete().eq('id', row.id)
+      continue
+    }
+    const { error: updErr } = await db
+      .from('ai_reply_queue')
+      .update({ status: 'pending', claimed_at: null })
+      .eq('id', row.id)
+      .eq('status', 'processing')
+    if (!updErr) requeued++
+  }
+  return requeued
+}
+
+async function runClaimedRow(rowId: string): Promise<void> {
+  const row = await fetchQueueRow(rowId)
+  if (!row) return
+  await runQueuedReply(row)
+}
+
+async function fetchQueueRow(rowId: string): Promise<AiReplyQueueRow | null> {
+  const { data, error } = await supabaseAdmin()
+    .from('ai_reply_queue')
+    .select(ROW_SELECT)
+    .eq('id', rowId)
+    .maybeSingle()
+  if (error) {
+    console.error('[ai reply queue] row fetch failed:', error)
+    return null
+  }
+  return (data as AiReplyQueueRow | null) ?? null
+}
+
+/**
+ * Run one claimed queue row through the reply pipeline. Owns its
+ * try/catch and never throws; the row is deleted on every exit path so
+ * a completed burst can never re-run — only a dead process (no finally)
+ * leaves a 'processing' row behind, which the pinger's requeue-stalled
+ * pass recovers.
+ */
+export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
+  const db = supabaseAdmin()
+  const {
+    account_id: accountId,
+    conversation_id: conversationId,
+    contact_id: contactId,
+    config_owner_user_id: configOwnerUserId,
+    inbound_message_id: inboundMessageId,
+  } = row
+
+  try {
+    const config = await loadAiConfig(db, accountId)
+    if (!config || !config.autoReplyEnabled) return
+
+    // Re-gate: a human agent assigned (or the bot disabled) while the
+    // row waited out the debounce wins over the LLM.
+    const { data: conv, error: convErr } = await db
+      .from('conversations')
+      .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
+      .eq('id', conversationId)
+      .maybeSingle()
+    if (convErr || !conv) return
+    if (conv.assigned_agent_id) return // a human owns this thread
+    if (conv.ai_autoreply_disabled) return // handed off / turned off here
+    // Cheap early-out; the authoritative cap check is the atomic claim
+    // below (this read can race a concurrent inbound).
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+
+    // Same stand-down as enqueue: message-level automations may have
+    // been activated while the row waited.
+    const { data: autoResponders } = await db
+      .from('automations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('is_active', true)
+      .in('trigger_type', ['new_message_received', 'keyword_match'])
+      .limit(1)
+    if (autoResponders && autoResponders.length > 0) return
+
+    // Router (Fase 1): classify the contact. Returning patients get the
+    // dedicated persona + their Feegow context; new patients keep the
+    // default prompt. Staff never reach this point (intercepted at
+    // enqueue), but the tag is re-checked as belt-and-braces.
+    const route = await resolveRoute(db, accountId, contactId, configOwnerUserId)
+    if (!route) return
+
+    const rawMessages = await buildConversationContext(db, conversationId)
+    if (rawMessages.length === 0) return
+
+    // Command messages (`!teste_*`, `!finalizar_teste`…) are console
+    // traffic, not patient speech — keep them out of the model's view so
+    // a staff member testing the bot stays anonymous to the model.
+    const messages = rawMessages.filter(
+      (m) => !(m.role === 'user' && m.content.trim().startsWith('!'))
+    )
+    if (messages.length === 0) return
+
+    // Account-wide throttle on the shared BYO key. The per-conversation
+    // cap bounds one thread; this bounds a burst across many threads (a
+    // marketing blast landing 200 replies at once) so we never run the
+    // owner's key past the provider's rate limit. Over the limit → skip
+    // the auto-reply; the inbound still sits in the inbox for a human.
+    const acctLimit = checkRateLimit(
+      `ai-autoreply:${accountId}`,
+      RATE_LIMITS.aiAutoReplyAccount
+    )
+    if (!acctLimit.success) {
+      console.warn(
+        `[ai auto-reply] account ${accountId} hit the per-account rate limit — skipping this inbound.`
+      )
+      return
+    }
+
+    // Ground the reply in the account's knowledge base (best-effort).
+    const knowledge = await retrieveKnowledge(
+      db,
+      accountId,
+      config,
+      latestUserMessage(messages)
+    )
+
+    // Persona (Fase 2): returning patients get the dedicated prompt
+    // (falls back to the default when not configured) plus their
+    // Feegow context so the model greets them as an existing patient.
+    // Test mode (staff) gets a synthetic visit date instead — the model
+    // must not learn anything about the real staff member.
+    let userPrompt = config.systemPrompt
+    if (route.persona === 'returning') {
+      userPrompt = config.systemPromptReturning?.trim()
+        ? config.systemPromptReturning
+        : config.systemPrompt
+      let contextBlock: string | null = null
+      if (route.patient?.name) {
+        contextBlock = [
+          'Contexto adicional do paciente (confirmado pelo cadastro):',
+          `- Nome completo: ${route.patient.name}`,
+          `- ID Feegow: ${route.patient.pacienteId}`,
+          'Trate-o como paciente antigo da clínica.',
+        ].join('\n')
+      } else if (route.patient?.syntheticVisitDate) {
+        contextBlock = [
+          'Contexto adicional do paciente (teste de recepção):',
+          `- Já realizou uma consulta na clínica em ${route.patient.syntheticVisitDate}.`,
+          'Trate-o como paciente antigo da clínica.',
+        ].join('\n')
+      }
+      if (contextBlock) {
+        userPrompt = `${userPrompt ?? ''}\n\n${contextBlock}`.trim()
+      }
+    }
+
+    const systemPrompt = buildSystemPrompt({
+      userPrompt,
+      mode: 'auto_reply',
+      knowledge,
+    })
+
+    const { text, handoff, usage } = await generateReply({
+      config,
+      systemPrompt,
+      messages,
+    })
+
+    // Record token spend on the account's BYO key. Fire-and-forget so it
+    // never adds latency to the customer-facing send: `logAiUsage`
+    // swallows its own errors, so the floating promise can't reject.
+    // Logged regardless of handoff — the provider call happened either
+    // way.
+    void logAiUsage(db, {
+      accountId,
+      conversationId,
+      mode: 'auto_reply',
+      provider: config.provider,
+      model: config.model,
+      usage,
+    })
+
+    if (handoff || !text) {
+      // Test mode: no real handoff side effects — the staff contact
+      // must stay usable, so no disable, no tags, no notifications.
+      if (route.testMode) {
+        try {
+          await engineSendText({
+            accountId,
+            userId: configOwnerUserId,
+            conversationId,
+            contactId,
+            text: '🧪 *Teste finalizado.* Em produção, eu transferiria esta conversa para um humano agora. Envie *!finalizar_teste* para encerrar o modo de teste.',
+            aiGenerated: false,
+          })
+        } catch (err) {
+          console.warn('[ai auto-reply] test handoff message failed:', err)
+        }
+        return
+      }
+
+      // The model can't (or shouldn't) answer — stop auto-replying on
+      // this thread and hand it to a human. We (a) pause the bot here
+      // (sticky until re-enabled), (b) route the conversation to the
+      // configured handoff agent — null leaves it in the shared queue —
+      // and (c) leave a short internal note so whoever picks it up has
+      // context. Assigning fires the `on_conversation_assigned` trigger,
+      // which notifies the agent.
+      const summary = buildHandoffSummary({
+        messages,
+        replyCount: conv.ai_reply_count ?? 0,
+      })
+      await db
+        .from('conversations')
+        .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
+        .eq('id', conversationId)
+      // Only set the assignee when a target is configured AND the thread
+      // isn't already owned — never stomp an existing human assignment.
+      if (config.handoffAgentId) {
+        await db
+          .from('conversations')
+          .update({ assigned_agent_id: config.handoffAgentId })
+          .eq('id', conversationId)
+          .is('assigned_agent_id', null)
+      }
+
+      // Fase 5 — escalation mechanics. All best-effort: a failure here
+      // must never break the handoff above.
+      await escalateToHumans({
+        db,
+        accountId,
+        contactId,
+        conversationId,
+        configOwnerUserId,
+        config,
+        contactName: route.contactName,
+        summary,
+      })
+      return
+    }
+
+    if (await hasNewerInbound(db, conversationId, inboundMessageId)) {
+      return
+    }
+
+    // Atomically claim a reply slot: the cap check + increment happen in
+    // one UPDATE, so concurrent inbounds can never overshoot the cap. If
+    // another inbound just took the last slot, `claimed` is false and we
+    // skip the send. (We consume a slot slightly before the send lands —
+    // fail-safe: under-reply rather than over-reply.)
+    const { data: claimed, error: claimErr } = await db.rpc(
+      'claim_ai_reply_slot',
+      {
+        conversation_id: conversationId,
+        max_replies: config.autoReplyMaxPerConversation,
+      }
+    )
+    if (claimErr) {
+      // A real error here (vs. losing the cap race) is almost always a
+      // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
+      // service role, or the migration not applied. Log it loudly: a
+      // silent return makes "auto-reply never fires" undiagnosable.
+      console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+      return
+    }
+    if (claimed !== true) return
+
+    await engineSendText({
+      accountId,
+      userId: configOwnerUserId,
+      conversationId,
+      contactId,
+      text,
+      aiGenerated: true,
+    })
+  } catch (err) {
+    console.error('[ai auto-reply] generation failed:', err)
+  } finally {
+    // Every exit path — send, handoff, gate, error — ends the row. A
+    // completed burst must never re-run.
+    const { error } = await db.from('ai_reply_queue').delete().eq('id', row.id)
+    if (error) {
+      console.error('[ai reply queue] row cleanup failed:', error)
+    }
+  }
+}
+
+async function hasNewerInbound(
+  db: ReturnType<typeof supabaseAdmin>,
+  conversationId: string,
+  inboundMessageId: string
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('messages')
+    .select('message_id')
+    .eq('conversation_id', conversationId)
+    .eq('sender_type', 'customer')
+    .order('created_at', { ascending: false })
+    .limit(1)
+  if (error || !data || data.length === 0) return false
+  return data[0].message_id !== inboundMessageId
+}
+
+/**
+ * True when the conversation's latest bot message is the NPS question
+ * sent by the reminders cron. A bare 0–10 answer to it is a survey
+ * score — the bot stands down and the score lands in the inbox.
+ */
+async function lastBotMessageIsNps(
+  db: ReturnType<typeof supabaseAdmin>,
+  conversationId: string
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('messages')
+    .select('content_text')
+    .eq('conversation_id', conversationId)
+    .eq('sender_type', 'bot')
+    .order('created_at', { ascending: false })
+    .limit(1)
+  if (error || !data || data.length === 0) return false
+  const text = (data[0] as { content_text?: string | null }).content_text ?? ''
+  return text.includes('recomendaria a Biomed')
+}
+
+// ============================================================
+// Router (Fase 1) — deterministic contact classification.
+// ============================================================
+
+interface PatientInfo {
+  name: string | null
+  pacienteId: number | null
+  /** Synthetic last-visit date for test mode (ISO yyyy-mm-dd). */
+  syntheticVisitDate?: string | null
+}
+
+interface RouteInfo {
+  persona: 'returning' | 'new'
+  patient: PatientInfo | null
+  contactName: string | null
+  /** True when the contact is staff running a bot test. */
+  testMode: boolean
+}
+
+/**
+ * Classify the contact for this generation:
+ *   - `staff` tag without a test tag → null (the enqueue gate already
+ *     intercepted them; belt-and-braces here)
+ *   - `staff` + test tag → the requested test persona (returning tests
+ *     get a synthetic patient with a stable pseudo-random visit date)
+ *   - `paciente_antigo` tag or a `feegow_patients` match (by
+ *     `contact_id`, then phone) → returning + patient context
+ *   - otherwise → new patient
+ * On first classification the route is persisted as a contact tag so
+ * the next message skips the lookup.
+ */
+async function resolveRoute(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  contactId: string,
+  auditUserId: string
+): Promise<RouteInfo | null> {
+  const { data: contact, error } = await db
+    .from('contacts')
+    .select('name, phone, contact_tags(tags(name))')
+    .eq('id', contactId)
+    .eq('account_id', accountId)
+    .maybeSingle()
+  if (error || !contact) return null
+
+  const tagNames = new Set(
+    ((contact.contact_tags as { tags?: { name?: string } | null }[] | null) ?? [])
+      .map((j) => j.tags?.name)
+      .filter((n): n is string => typeof n === 'string')
+  )
+
+  const contactName = (contact.name as string | null) ?? null
+
+  if (tagNames.has(STAFF_TAG)) {
+    const testMode = testModeFromTagNames(tagNames)
+    if (testMode === 'returning') {
+      return {
+        persona: 'returning',
+        patient: syntheticReturningPatient(contactId),
+        contactName,
+        testMode: true,
+      }
+    }
+    if (testMode === 'new') {
+      return { persona: 'new', patient: null, contactName, testMode: true }
+    }
+    return null
+  }
+
+  const phoneDigits = normalizePhone((contact.phone as string) ?? '')
+  const patient = await findPatientByContact(db, accountId, contactId, phoneDigits)
+
+  if (patient) {
+    if (!tagNames.has(RETURNING_TAG)) {
+      await addContactTags(db, accountId, auditUserId, contactId, [
+        RETURNING_TAG,
+      ]).catch((err) =>
+        console.warn('[ai router] tag paciente_antigo failed:', err)
+      )
+    }
+    return { persona: 'returning', patient, contactName, testMode: false }
+  }
+
+  if (!tagNames.has(NEW_PATIENT_TAG)) {
+    await addContactTags(db, accountId, auditUserId, contactId, [
+      NEW_PATIENT_TAG,
+    ]).catch((err) =>
+      console.warn('[ai router] tag paciente_novo failed:', err)
+    )
+  }
+  return { persona: 'new', patient: null, contactName, testMode: false }
+}
+
+/**
+ * A stable pseudo-random patient for `!teste_paciente_antigo`: the same
+ * contact always gets the same simulated visit date (within the last
+ * ~180 days), so the bot stays consistent across the test session
+ * without knowing anything about the real staff member.
+ */
+function syntheticReturningPatient(contactId: string): PatientInfo {
+  let seed = 0
+  for (let i = 0; i < contactId.length; i++) {
+    seed = (seed * 31 + contactId.charCodeAt(i)) >>> 0
+  }
+  const daysAgo = (seed % 180) + 1
+  const date = new Date(Date.now() - daysAgo * 86_400_000)
+  const dd = String(date.getDate()).padStart(2, '0')
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  return {
+    name: null,
+    pacienteId: null,
+    syntheticVisitDate: `${dd}/${mm}/${date.getFullYear()}`,
+  }
+}
+
+/**
+ * Look the contact up in the Feegow patient cache: `contact_id` link
+ * first (exact), then phone (with BR country-code variants).
+ */
+async function findPatientByContact(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  contactId: string,
+  phoneDigits: string
+): Promise<PatientInfo | null> {
+  const { data: byContact, error: byContactErr } = await db
+    .from('feegow_patients')
+    .select('paciente_id, nome_completo')
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .maybeSingle()
+  if (byContactErr) {
+    console.warn('[ai router] feegow contact lookup failed:', byContactErr)
+  } else if (byContact) {
+    return {
+      name: (byContact.nome_completo as string | null) ?? null,
+      pacienteId: byContact.paciente_id as number,
+    }
+  }
+
+  if (!phoneDigits) return null
+  const variants = [...new Set([phoneDigits, phoneDigits.replace(/^55/, ''), `55${phoneDigits}`])]
+  const { data: byPhone } = await db
+    .from('feegow_patients')
+    .select('paciente_id, nome_completo')
+    .eq('account_id', accountId)
+    .in('phone', variants)
+    .limit(1)
+  if (!byPhone || byPhone.length === 0) return null
+  return {
+    name: (byPhone[0].nome_completo as string | null) ?? null,
+    pacienteId: byPhone[0].paciente_id as number,
+  }
+}
+
+// ============================================================
+// Fase 5 — escalation to humans.
+// ============================================================
+
+interface EscalateInput {
+  db: ReturnType<typeof supabaseAdmin>
+  accountId: string
+  contactId: string
+  conversationId: string
+  configOwnerUserId: string
+  config: import('./types').AiConfig
+  contactName: string | null
+  summary: string
+}
+
+/**
+ * After the bot pauses a thread: mark the contact, reassure the
+ * patient (fixed, non-LLM message), and ping the configured internal
+ * numbers so a human takes over. Everything is best-effort — the
+ * handoff itself already happened.
+ */
+async function escalateToHumans(input: EscalateInput): Promise<void> {
+  const {
+    db,
+    accountId,
+    contactId,
+    conversationId,
+    configOwnerUserId,
+    config,
+    contactName,
+    summary,
+  } = input
+
+  // 1. Visibility: the `escalado_humano` tag is the ban marker that
+  //    `!retirar_ban <numero>` removes.
+  try {
+    await addContactTags(db, accountId, configOwnerUserId, contactId, [
+      ESCALATED_TAG,
+    ])
+  } catch (err) {
+    console.warn('[ai auto-reply] escalation tag failed:', err)
+  }
+
+  // 2. Reassure the patient before the bot goes quiet.
+  if (config.handoffCourtesyMessage?.trim()) {
+    try {
+      await engineSendText({
+        accountId,
+        userId: configOwnerUserId,
+        conversationId,
+        contactId,
+        text: config.handoffCourtesyMessage.trim(),
+        aiGenerated: false,
+      })
+    } catch (err) {
+      console.warn('[ai auto-reply] handoff courtesy send failed:', err)
+    }
+  }
+
+  // 3. Notify the internal numbers on their own WhatsApp. The resolved
+  //    contact gets the `staff` tag so the bot never answers them, and
+  //    their reply (even just "ok") is handled by the command console.
+  if (config.escalationNotifyPhones.length === 0) return
+  const who = contactName ?? 'contato'
+  const short = summary.replace(/\s+/g, ' ').slice(0, 160)
+  for (const digits of config.escalationNotifyPhones) {
+    try {
+      const resolved = await resolveConversationByPhone(
+        db,
+        accountId,
+        `+${digits}`
+      )
+      await addContactTags(db, accountId, configOwnerUserId, resolved.contactId, [
+        STAFF_TAG,
+      ]).catch(() => {})
+      await sendMessageToConversation(db, accountId, {
+        conversationId: resolved.conversationId,
+        messageType: 'text',
+        contentText:
+          `⚠️ *Escalação do IA* — ${who}\n${short}\n\n` +
+          `Assuma no inbox ou responda *!comandos* aqui para o console.`,
+      })
+    } catch (err) {
+      console.warn(
+        `[ai auto-reply] escalation notify failed for ${digits}:`,
+        err
+      )
+    }
+  }
+}
+
+/**
+ * Best-effort "typing…" for the inbound we're about to answer. Swallows
+ * every failure (no WhatsApp config, bad token, Meta 4xx) with a warning
+ * — the indicator is cosmetic, the reply is not.
+ */
+async function showTypingIndicator(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  inboundMessageId: string
+): Promise<void> {
+  try {
+    const { phoneNumberId, accessToken } = await loadAccountMetaCredentials(
+      db,
+      accountId
+    )
+    await sendTypingIndicator({
+      phoneNumberId,
+      accessToken,
+      messageId: inboundMessageId,
+    })
+  } catch (err) {
+    console.warn('[ai auto-reply] typing indicator failed (continuing):', err)
+  }
+}

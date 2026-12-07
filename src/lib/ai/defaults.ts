@@ -29,6 +29,7 @@ export const MAX_OUTPUT_TOKENS = 1024
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_CONTEXT_MESSAGE_LIMIT = 20
+const DEFAULT_REPLY_DEBOUNCE_MS = 3000
 
 /** Per-call provider timeout. Override with `AI_REQUEST_TIMEOUT_MS`. */
 export function aiRequestTimeoutMs(): number {
@@ -41,6 +42,20 @@ export function aiRequestTimeoutMs(): number {
 export function aiContextMessageLimit(): number {
   const raw = Number(process.env.AI_CONTEXT_MESSAGE_LIMIT)
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_CONTEXT_MESSAGE_LIMIT
+}
+
+/**
+ * Debounce window for the AI auto-reply queue, in milliseconds: a
+ * burst of inbound messages within this window is answered once, with
+ * the whole burst as context (see lib/ai/reply-queue.ts). Override
+ * with `AI_REPLY_DEBOUNCE_MS`; unset/empty falls back to the default,
+ * and `0` disables the window (reply as soon as each message lands).
+ */
+export function aiReplyDebounceMs(): number {
+  const raw = process.env.AI_REPLY_DEBOUNCE_MS?.trim()
+  if (!raw) return DEFAULT_REPLY_DEBOUNCE_MS
+  const ms = Number(raw)
+  return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : DEFAULT_REPLY_DEBOUNCE_MS
 }
 
 /**

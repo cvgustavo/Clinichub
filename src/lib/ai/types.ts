@@ -27,6 +27,15 @@ export interface AiConfig {
    *  agent's `auth.users.id`, or null to leave it unassigned (drop into
    *  the shared queue). */
   handoffAgentId: string | null
+  /** Persona injected when the contact is a returning patient (lookup
+   *  in `feegow_patients`). Falls back to `systemPrompt` when null. */
+  systemPromptReturning: string | null
+  /** Fixed (non-LLM) message sent to the patient before the bot pauses
+   *  on escalation. Null = no message. */
+  handoffCourtesyMessage: string | null
+  /** Internal numbers (digits, comma-separated in storage) notified on
+   *  escalation via their own WhatsApp. */
+  escalationNotifyPhones: string[]
   /** Optional OpenAI-compatible key for embeddings. When set, the
    *  knowledge base is embedded and semantic retrieval turns on; when
    *  null, retrieval falls back to lexical full-text search. */

@@ -24,6 +24,7 @@ import { MAX_TAG_CHAIN_DEPTH, getTagChainDepth } from '@/lib/contacts/tag-chain'
 import { engineSendText, engineSendTemplate, engineSendInteractive } from './meta-send'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
+import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import { getT } from '@/lib/i18n/translate'
 import { isWithinTimeWindow } from './time-of-day'
 
@@ -988,11 +989,29 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
 
     case 'close_conversation': {
       if (!args.contactId) throw new Error(tErr('needsContact', { step: 'close_conversation' }))
+      // Resolve the conversation id first so the `conversation.closed`
+      // webhook payload can carry it (the update below targets by
+      // account + contact).
+      const { data: convRow } = await db
+        .from('conversations')
+        .select('id')
+        .eq('account_id', args.automation.account_id)
+        .eq('contact_id', args.contactId)
+        .limit(1)
       await db
         .from('conversations')
         .update({ status: 'closed', updated_at: new Date().toISOString() })
         .eq('account_id', args.automation.account_id)
         .eq('contact_id', args.contactId)
+      // Public-webhook fan-out (conversation.closed). Best-effort and
+      // fire-and-forget — dispatchWebhookEvent never throws.
+      const conversationId = convRow?.[0]?.id
+      if (conversationId) {
+        await dispatchWebhookEvent(db, args.automation.account_id, 'conversation.closed', {
+          conversation_id: conversationId,
+          contact_id: args.contactId,
+        })
+      }
       return 'conversation closed'
     }
 

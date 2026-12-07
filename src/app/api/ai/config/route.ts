@@ -35,7 +35,7 @@ export async function GET() {
       // `api_key` is selected only to derive `has_key` — it is stripped
       // out below and never returned to the client.
       .select(
-        'provider, model, base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, api_key, embeddings_api_key',
+        'provider, model, base_url, system_prompt, system_prompt_paciente_antigo, handoff_courtesy_message, escalation_notify_phones, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, api_key, embeddings_api_key',
       )
       .eq('account_id', accountId)
       .maybeSingle()
@@ -95,6 +95,21 @@ export async function POST(request: Request) {
     const systemPrompt =
       typeof body.system_prompt === 'string' && body.system_prompt.trim()
         ? body.system_prompt.trim()
+        : null
+    const systemPromptReturning =
+      typeof body.system_prompt_paciente_antigo === 'string' &&
+      body.system_prompt_paciente_antigo.trim()
+        ? body.system_prompt_paciente_antigo.trim()
+        : null
+    const handoffCourtesyMessage =
+      typeof body.handoff_courtesy_message === 'string' &&
+      body.handoff_courtesy_message.trim()
+        ? body.handoff_courtesy_message.trim()
+        : null
+    const escalationNotifyPhones =
+      typeof body.escalation_notify_phones === 'string' &&
+      body.escalation_notify_phones.trim()
+        ? body.escalation_notify_phones.trim()
         : null
     const isActive = body.is_active === true
     const autoReplyEnabled = body.auto_reply_enabled === true
@@ -187,6 +202,9 @@ export async function POST(request: Request) {
           apiKey: apiKeyPlain,
           baseUrl,
           systemPrompt,
+          systemPromptReturning: null,
+          handoffCourtesyMessage: null,
+          escalationNotifyPhones: [],
           isActive,
           autoReplyEnabled,
           autoReplyMaxPerConversation: maxPer,
@@ -228,6 +246,9 @@ export async function POST(request: Request) {
       model,
       base_url: baseUrl,
       system_prompt: systemPrompt,
+      system_prompt_paciente_antigo: systemPromptReturning,
+      handoff_courtesy_message: handoffCourtesyMessage,
+      escalation_notify_phones: escalationNotifyPhones,
       is_active: isActive,
       auto_reply_enabled: autoReplyEnabled,
       auto_reply_max_per_conversation: maxPer,

@@ -393,6 +393,7 @@ things happen in your account. **Migration required:** apply
 | `message.received`       | An inbound message arrives from a contact         |
 | `message.status_updated` | A message you sent changed delivery status        |
 | `conversation.created`   | A new conversation is opened for a contact (by an inbound message or `POST /api/v1/messages`) |
+| `conversation.closed`    | A conversation is closed (agent or a `close_conversation` automation step) |
 
 ### Managing endpoints
 
@@ -433,6 +434,8 @@ delivery uuid you can dedupe on, and `data` varies by `event`:
 // message.received
 { "conversation_id": "…", "contact_id": "…", "whatsapp_message_id": "wamid.…", "content_type": "text", "text": "Hi 👋" }
 // conversation.created
+{ "conversation_id": "…", "contact_id": "…" }
+// conversation.closed
 { "conversation_id": "…", "contact_id": "…" }
 // message.status_updated
 { "whatsapp_message_id": "wamid.…", "conversation_id": "…", "status": "delivered" }
