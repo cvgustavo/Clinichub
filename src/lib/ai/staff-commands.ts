@@ -187,7 +187,7 @@ function commandList(): string {
     '*!relatorio_atendimento* — resumo das últimas 12h',
     '*!agenda_da_semana* — consultas de hoje a +7 dias',
     '*!retirar_ban <numero>* — reativa o bot para um cliente',
-    '*!pago <numero>* — confirma o pagamento no Feegow (PIX). Opcional: cartao, debito, dinheiro',
+    '*!pago <paciente>* — nome ou telefone. Opcional no fim: pix, cartao, debito, dinheiro',
     '*!teste_paciente_novo* — testar o Grok como paciente novo',
     '*!teste_paciente_antigo* — testar o Grok como paciente antigo',
     '*!finalizar_teste* — encerra o teste e apaga a conversa de teste',
@@ -387,30 +387,105 @@ async function buildWeekAgenda(
   return lines.join('\n')
 }
 
+const PAYMENT_METHODS = new Set(['pix', 'cartao', 'cartão', 'debito', 'débito', 'dinheiro'])
+
+export function parsePagoCommand(
+  command: string,
+): { patient: string; method: string } | null {
+  const rest = command.trim().replace(/^!pago\s+/i, '')
+  if (!rest || rest === command.trim()) return null
+  const parts = rest.split(/\s+/)
+  const last = parts[parts.length - 1]?.toLowerCase()
+  const method = last && PAYMENT_METHODS.has(last) ? last : 'pix'
+  const patient = (method === 'pix' && last !== 'pix' ? parts : parts.slice(0, -1))
+    .join(' ')
+    .trim()
+  if (patient.length < 2) return null
+  return { patient, method }
+}
+
+async function findPatientForPayment(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  query: string,
+): Promise<{
+  contact?: { id: string; name: string | null; phone: string | null }
+  pacienteId?: number
+  label: string
+  error?: string
+}> {
+  const digits = normalizePhone(query)
+  const looksLikePhone = digits.length >= 8 && digits.length >= query.replace(/\s/g, '').length - 2
+  if (looksLikePhone) {
+    const { data: contacts } = await db
+      .from('contacts')
+      .select('id, name, phone')
+      .eq('account_id', accountId)
+      .in('phone', brMobileVariants(digits))
+      .limit(5)
+    const contact = contacts?.[0]
+    if (!contact) return { label: query, error: '❌ Não achei um contato com esse telefone.' }
+    return { contact, label: contact.name || contact.phone || query }
+  }
+
+  const like = `%${query.replace(/%/g, '')}%`
+  const { data: contacts } = await db
+    .from('contacts')
+    .select('id, name, phone')
+    .eq('account_id', accountId)
+    .ilike('name', like)
+    .limit(5)
+  const { data: patients } = await db
+    .from('feegow_patients')
+    .select('paciente_id, nome_completo, contact_id')
+    .eq('account_id', accountId)
+    .ilike('nome_completo', like)
+    .limit(5)
+
+  const labels = [
+    ...(contacts ?? []).map((c) => c.name || c.phone),
+    ...(patients ?? []).map((p) => p.nome_completo),
+  ].filter(Boolean)
+  const unique = [...new Set(labels.map((l) => String(l)))]
+  if (unique.length > 1) {
+    return {
+      label: query,
+      error: `❌ Achei mais de um paciente: ${unique.slice(0, 4).join(', ')}. Use o nome completo ou o telefone.`,
+    }
+  }
+  const contact = contacts?.[0]
+  const patient = patients?.[0]
+  if (!contact && !patient) return { label: query, error: '❌ Não achei esse paciente pelo nome.' }
+  return {
+    contact,
+    pacienteId: patient?.paciente_id as number | undefined,
+    label: contact?.name || patient?.nome_completo || query,
+  }
+}
+
 async function confirmPayment(
   db: ReturnType<typeof supabaseAdmin>,
   accountId: string,
   userId: string,
   command: string,
 ): Promise<string> {
-  const match = command.match(/^!pago\s+(\d[\d\s().-]*)(?:\s+(\S+))?$/)
-  if (!match) return '❌ Use *!pago 85999999999* ou *!pago 85999999999 cartao*.'
-  const digits = normalizePhone(match[1])
-  if (!digits) return '❌ Informe o telefone do paciente.'
-  const variants = brMobileVariants(digits)
-  const { data: contacts } = await db
-    .from('contacts')
-    .select('id, name, phone')
-    .eq('account_id', accountId)
-    .in('phone', variants)
-    .limit(5)
-  const contact = contacts?.[0]
-  if (!contact) return '❌ Não achei um contato com esse telefone.'
+  const parsed = parsePagoCommand(command)
+  if (!parsed) return '❌ Use *!pago Maria Silva* ou *!pago 85999999999 pix*.'
+  const found = await findPatientForPayment(db, accountId, parsed.patient)
+  if (found.error) return found.error
+  const contact = found.contact
   const { data: appointments } = await db
     .from('feegow_appointments')
-    .select('id, agendamento_id, data, horario, status')
+    .select('id, agendamento_id, data, horario, status, contact_id, paciente_id')
     .eq('account_id', accountId)
-    .eq('contact_id', contact.id)
+    .or(
+      [
+        contact?.id ? `contact_id.eq.${contact.id}` : '',
+        found.pacienteId ? `paciente_id.eq.${found.pacienteId}` : '',
+      ]
+        .filter(Boolean)
+        .join(','),
+    )
     .in('status', ['criado', 'reservado'])
     .order('created_at', { ascending: false })
     .limit(1)
@@ -422,29 +497,32 @@ async function confirmPayment(
     const paid = await markAppointmentPaid({
       bookingId: appt.agendamento_id as number,
       amountCentavos: Number(process.env.FEEGOW_CONSULTA_VALOR_CENTAVOS || 35000),
-      paymentMethod: paymentMethodFromText(match[2] ?? 'pix'),
+      paymentMethod: paymentMethodFromText(parsed.method),
     })
     await db
       .from('feegow_appointments')
       .update({ status: 'pago' })
       .eq('id', appt.id)
-    const { data: conv } = await db
-      .from('conversations')
-      .select('id')
-      .eq('account_id', accountId)
-      .eq('contact_id', contact.id)
-      .limit(1)
-    if (conv?.[0]?.id) {
-      await engineSendText({
-        accountId,
-        userId,
-        conversationId: conv[0].id as string,
-        contactId: contact.id as string,
-        text: 'Pagamento confirmado. Sua consulta está marcada e a vaga foi confirmada no sistema.',
-      })
+    const notifyId = (contact?.id ?? appt.contact_id) as string | null
+    if (notifyId) {
+      const { data: conv } = await db
+        .from('conversations')
+        .select('id')
+        .eq('account_id', accountId)
+        .eq('contact_id', notifyId)
+        .limit(1)
+      if (conv?.[0]?.id) {
+        await engineSendText({
+          accountId,
+          userId,
+          conversationId: conv[0].id as string,
+          contactId: notifyId,
+          text: 'Pagamento confirmado. Sua consulta está marcada e a vaga foi confirmada no sistema.',
+        })
+      }
     }
     const when = `${appt.data} às ${String(appt.horario ?? '').slice(0, 5)}`
-    return `✅ Pagamento lançado no Feegow para ${contact.name || contact.phone}. Consulta ${when}. Recibo ${paid.paymentId ?? 'sem id'}.`
+    return `✅ Pagamento lançado no Feegow para ${found.label}. Consulta ${when}. Recibo ${paid.paymentId ?? 'sem id'}.`
   } catch (err) {
     const message = err instanceof Error ? err.message : 'falha no Feegow'
     return `❌ Reserva encontrada, mas o Feegow não aceitou o pagamento: ${message}`

@@ -180,6 +180,7 @@ function resolveCall(table: string, s: ChainSpec): unknown {
 import {
   isStaffContact,
   handleStaffCommand,
+  parsePagoCommand,
   STAFF_TAG,
   type StaffCommandArgs,
 } from './staff-commands'
@@ -217,6 +218,20 @@ function lastReply(): { text: string } | null {
   const last = calls[calls.length - 1][0] as { text: string }
   return last
 }
+
+describe('parsePagoCommand', () => {
+  it('accepts a name or a phone, with an optional payment method', () => {
+    expect(parsePagoCommand('!pago Maria Silva')).toEqual({
+      patient: 'Maria Silva',
+      method: 'pix',
+    })
+    expect(parsePagoCommand('!pago 85999999999 cartao')).toEqual({
+      patient: '85999999999',
+      method: 'cartao',
+    })
+    expect(parsePagoCommand('!pago')).toBeNull()
+  })
+})
 
 describe('isStaffContact', () => {
   it('is true when the contact carries the staff tag', async () => {
