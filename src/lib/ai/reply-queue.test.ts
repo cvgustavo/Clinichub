@@ -814,12 +814,12 @@ describe('enqueueAiReply — staff console (Fase 1)', () => {
     expect(h.state.rpcCalls.some((c) => c.name === 'upsert_ai_reply_row')).toBe(false)
   })
 
-  it('stands down for a bare 0–10 answer to the NPS question', async () => {
+  it('stands down for a score and suggestion after the NPS question', async () => {
     h.state.latestBotMessage = {
-      content_text: 'De 0 a 10, quanto você recomendaria a Biomed Nutrologia?',
+      content_text: 'De 1 a 5, como você avalia sua experiência com a gente?',
     }
 
-    await enqueueAiReply({ ...ARGS, text: '9' })
+    await enqueueAiReply({ ...ARGS, text: '5\nSugestão: menos espera' })
 
     expect(h.state.rpcCalls.some((c) => c.name === 'upsert_ai_reply_row')).toBe(false)
     expect(h.generateReply).not.toHaveBeenCalled()

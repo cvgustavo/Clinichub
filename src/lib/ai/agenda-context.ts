@@ -177,9 +177,10 @@ export function formatAgendaOptions(
   const parts = [
     'Horários livres do Dr. Gustavo, consultados agora no sistema. Use só estes. Não invente outro horário. Não transfira só porque a pessoa quer marcar.',
     'Sempre indique um horário de manhã e um de tarde, com a data humanizada do bloco abaixo (exemplo: próxima quinta-feira, dia 17/12).',
-    'Depois que a pessoa escolher, peça numa única mensagem o que faltar: nome completo, data de nascimento, CPF, rua, número e CEP. Não confirme a consulta ainda.',
-    'Não peça bairro, cidade nem estado. Quando houver um bloco "CEP consultado", confirme esses dados.',
-    'Particular: a vaga só fica confirmada depois do pagamento. Diga que o link de pagamento será enviado na sequência. Não invente link.',
+    'Depois que a pessoa escolher, peça numa única mensagem o que faltar: nome completo, data de nascimento, CPF, rua, número e CEP.',
+    'Quando tiver os dados, confirme tudo numa mensagem só, inclusive o nome completo, o horário humanizado e o endereço. Pergunte se está correto. Não transfira nessa mensagem.',
+    'Não peça bairro, cidade nem estado. Quando houver um bloco "CEP consultado", use esses dados na confirmação.',
+    'Particular: depois que a pessoa confirmar os dados, diga que a atendente envia o link de pagamento e confirma a vaga, e só então transfira. Não invente link e não confirme a consulta você mesma.',
     'Convênio: confirme com a lista da base. Se não atender, diga não e cite os que atendemos.',
     formatPeriodPair('Presencial', morningAndAfternoonFromOptions(presencial), rooms, now),
     formatPeriodPair('Online', morningAndAfternoonFromOptions(online), rooms, now),

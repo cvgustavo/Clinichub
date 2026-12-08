@@ -26,6 +26,7 @@ import { engineSendText } from '@/lib/flows/meta-send'
 import { searchAppointments } from '@/lib/feegow/service'
 import { resolveAuditUserId } from '@/lib/api/v1/contacts'
 import { toFeegowDate } from '@/lib/feegow/client'
+import { NPS_MESSAGE, npsDue } from '@/lib/feegow/nps'
 
 export async function GET(request: Request) {
   const expected = process.env.AUTOMATION_CRON_SECRET
@@ -71,20 +72,18 @@ export async function GET(request: Request) {
         data_end: toFeegowDate(tomorrow),
       })
 
-      const tomorrowKey = toFeegowDate(tomorrow)
-      const todayKey = toFeegowDate(today)
-      const nowHhMm = `${String(today.getHours()).padStart(2, '0')}:${String(
-        today.getMinutes()
-      ).padStart(2, '0')}`
+      const tomorrowKey = isoDate(tomorrow)
+      const lookback = new Date(today)
+      lookback.setDate(lookback.getDate() - 2)
+      const lookbackKey = isoDate(lookback)
 
       const { data: candidates } = await db
         .from('feegow_appointments')
-        .select('id, contact_id, data, horario')
+        .select('id, contact_id, data, horario, reminder_sent_at, nps_sent_at')
         .eq('account_id', accountId)
         .not('contact_id', 'is', null)
-        .or(
-          `and(data.eq.${tomorrowKey},reminder_sent_at.is.null),and(data.eq.${todayKey},nps_sent_at.is.null)`
-        )
+        .gte('data', lookbackKey)
+        .lte('data', tomorrowKey)
         .limit(200)
 
       for (const appt of candidates ?? []) {
@@ -93,6 +92,8 @@ export async function GET(request: Request) {
           contact_id: string
           data: string
           horario: string | null
+          reminder_sent_at: string | null
+          nps_sent_at: string | null
         }
         const horario = (a.horario ?? '').slice(0, 5)
 
@@ -113,8 +114,8 @@ export async function GET(request: Request) {
           .maybeSingle()
         const name = (contact?.name as string | undefined) ?? 'paciente'
 
-        if (a.data === tomorrowKey) {
-          const pretty = tomorrowKey.split('-').reverse().join('/')
+        if (a.data === tomorrowKey && !a.reminder_sent_at) {
+          const pretty = toFeegowDate(tomorrow)
           await engineSendText({
             accountId,
             userId: auditUserId,
@@ -132,16 +133,13 @@ export async function GET(request: Request) {
           continue
         }
 
-        if (a.data === todayKey && horario && horario <= nowHhMm) {
+        if (!a.nps_sent_at && npsDue(a.data, a.horario, today)) {
           await engineSendText({
             accountId,
             userId: auditUserId,
             conversationId,
             contactId: a.contact_id,
-            text:
-              `Olá, ${name}! 😊\n\nEsperamos que sua consulta tenha sido ótima.\n\n` +
-              'De 0 a 10, quanto você recomendaria a Biomed Nutrologia para um amigo ou familiar?\n\n' +
-              'Sua opinião é muito importante para nós.',
+            text: `Olá, ${name}! 😊\n\n${NPS_MESSAGE}`,
           })
           await db
             .from('feegow_appointments')
@@ -156,4 +154,11 @@ export async function GET(request: Request) {
   }
 
   return NextResponse.json({ confirmed_sent: confirmedSent, nps_sent: npsSent })
+}
+
+function isoDate(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }

@@ -30,7 +30,7 @@ import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
 import { buildSystemPrompt, aiReplyDebounceMs } from './defaults'
 import { agendaContextBlock, withAgenda } from './agenda-context'
-import { buildHandoffSummary } from './handoff'
+import { buildAttendantBriefing, buildHandoffSummary } from './handoff'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
 import {
@@ -143,13 +143,9 @@ export async function enqueueAiReply(args: EnqueueAiReplyArgs): Promise<void> {
       }
     }
 
-    // NPS guard: a bare 0–10 answer to the NPS question is a survey
-    // score, not a question — let it land in the inbox for the humans
-    // instead of having the bot reply to "9".
-    if (
-      /^(10|[0-9])$/.test(text.trim()) &&
-      (await lastBotMessageIsNps(db, conversationId))
-    ) {
+    // NPS guard: the score (and an optional suggestion) lands in the
+    // inbox. The bot does not reply to that message.
+    if (await lastBotMessageIsNps(db, conversationId)) {
       return
     }
 
@@ -566,6 +562,7 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
         config,
         contactName: route.contactName,
         summary,
+        messages,
       })
       return
     }
@@ -650,7 +647,7 @@ async function lastBotMessageIsNps(
     .limit(1)
   if (error || !data || data.length === 0) return false
   const text = (data[0] as { content_text?: string | null }).content_text ?? ''
-  return text.includes('recomendaria a Biomed')
+  return text.includes('como você avalia sua experiência')
 }
 
 // ============================================================
@@ -821,6 +818,7 @@ interface EscalateInput {
   config: import('./types').AiConfig
   contactName: string | null
   summary: string
+  messages: import('./types').ChatMessage[]
 }
 
 /**
@@ -838,7 +836,6 @@ async function escalateToHumans(input: EscalateInput): Promise<void> {
     configOwnerUserId,
     config,
     contactName,
-    summary,
   } = input
 
   // 1. Visibility: the `escalado_humano` tag is the ban marker that
@@ -871,8 +868,10 @@ async function escalateToHumans(input: EscalateInput): Promise<void> {
   //    contact gets the `staff` tag so the bot never answers them, and
   //    their reply (even just "ok") is handled by the command console.
   if (config.escalationNotifyPhones.length === 0) return
-  const who = contactName ?? 'contato'
-  const short = summary.replace(/\s+/g, ' ').slice(0, 160)
+  const briefing = buildAttendantBriefing({
+    messages: input.messages,
+    contactName,
+  })
   for (const digits of config.escalationNotifyPhones) {
     try {
       const resolved = await resolveConversationByPhone(
@@ -886,9 +885,7 @@ async function escalateToHumans(input: EscalateInput): Promise<void> {
       await sendMessageToConversation(db, accountId, {
         conversationId: resolved.conversationId,
         messageType: 'text',
-        contentText:
-          `⚠️ *Escalação do IA* — ${who}\n${short}\n\n` +
-          `Assuma no inbox ou responda *!comandos* aqui para o console.`,
+        contentText: briefing,
       })
     } catch (err) {
       console.warn(
