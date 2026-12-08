@@ -5,6 +5,7 @@ import { loadAiConfig } from '@/lib/ai/config'
 import { retrieveKnowledge } from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
+import { agendaContextBlock, withAgenda } from '@/lib/ai/agenda-context'
 import { latestUserMessage } from '@/lib/ai/query'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 import { getT } from '@/lib/i18n/translate'
@@ -82,7 +83,7 @@ export async function POST(request: Request) {
       latestUserMessage(messages),
     )
     const systemPrompt = buildSystemPrompt({
-      userPrompt: config.systemPrompt,
+      userPrompt: withAgenda(config.systemPrompt, await agendaContextBlock()),
       mode: 'auto_reply',
       knowledge,
     })

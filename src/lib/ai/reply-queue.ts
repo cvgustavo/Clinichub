@@ -29,6 +29,7 @@ import { buildConversationContext } from './context'
 import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
 import { buildSystemPrompt, aiReplyDebounceMs } from './defaults'
+import { agendaContextBlock, withAgenda } from './agenda-context'
 import { buildHandoffSummary } from './handoff'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
@@ -482,7 +483,7 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
     }
 
     const systemPrompt = buildSystemPrompt({
-      userPrompt,
+      userPrompt: withAgenda(userPrompt, await agendaContextBlock()),
       mode: 'auto_reply',
       knowledge,
     })
