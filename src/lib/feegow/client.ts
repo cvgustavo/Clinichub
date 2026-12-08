@@ -260,6 +260,51 @@ export const feegowClient = {
     return res.content;
   },
 
+  /** POST /patient/edit — atualiza cadastro existente. */
+  async editPatient(body: {
+    paciente_id: number
+    nome_completo?: string
+    cpf?: string
+    data_nascimento?: string
+    celular?: string
+    cep?: string
+    endereco?: string
+    numero?: string
+    bairro?: string
+    cidade?: string
+    estado?: string
+  }): Promise<string> {
+    const res = await feegowRequest<string>('/patient/edit', { method: 'POST', body })
+    return assertSuccess(res)
+  },
+
+  /**
+   * POST /financial/pay-booking — registra o pagamento do agendamento.
+   * `amount` em reais (a doc usa 150 e "150.00", não centavos).
+   */
+  async payBooking(params: {
+    bookingId: number
+    amount: string
+    paymentMethod: number
+    paymentDate: string
+    associationId?: number
+    accountId?: number
+  }): Promise<{ paymentId?: number }> {
+    const query = new URLSearchParams({
+      bookingId: String(params.bookingId),
+      amount: params.amount,
+      associationId: String(params.associationId ?? 0),
+      accountId: String(params.accountId ?? 0),
+      paymentMethod: String(params.paymentMethod),
+      paymentDate: params.paymentDate,
+    })
+    const res = await feegowRequest<{ paymentId?: number }>(
+      `/financial/pay-booking?${query.toString()}`,
+      { method: 'POST' },
+    )
+    return assertSuccess(res)
+  },
+
   /** POST /patient/create — retorna { paciente_id }. */
   async createPatient(body: {
     nome_completo: string;

@@ -30,6 +30,7 @@ import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
 import { buildSystemPrompt, aiReplyDebounceMs } from './defaults'
 import { agendaContextBlock, withAgenda } from './agenda-context'
+import { reserveIfChosen } from './reserve-slot'
 import { buildAttendantBriefing, buildHandoffSummary } from './handoff'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
@@ -478,11 +479,20 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
       }
     }
 
+    const transcript = messages.map((m) => m.content).join('\n')
+    const reservation = route.testMode
+      ? ''
+      : await reserveIfChosen({
+          db,
+          accountId,
+          contactId,
+          latestUserText: messages[messages.length - 1]?.content ?? '',
+          transcript,
+        })
     const systemPrompt = buildSystemPrompt({
-      userPrompt: withAgenda(
-        userPrompt,
-        await agendaContextBlock(messages.map((m) => m.content).join('\n')),
-      ),
+      userPrompt: [withAgenda(userPrompt, await agendaContextBlock(transcript)), reservation]
+        .filter(Boolean)
+        .join('\n\n'),
       mode: 'auto_reply',
       knowledge,
     })

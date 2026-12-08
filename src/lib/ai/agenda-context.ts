@@ -5,9 +5,10 @@ import type { FeegowRawSchedule, FeegowSlotRow } from '@/lib/feegow/types'
 
 /** Dr. Gustavo — Feegow: GUSTAVO CAVALCANTE- NUTROLOGO. */
 const PROFISSIONAL_ID = Number(process.env.FEEGOW_AGENDA_PROFISSIONAL_ID || 5249)
-const ESPECIALIDADE_ID = Number(process.env.FEEGOW_AGENDA_ESPECIALIDADE_ID || 229)
 /** Consulta online no catálogo da clínica. */
 const CONSULTA_ONLINE_ID = Number(process.env.FEEGOW_CONSULTA_ONLINE_ID || 3)
+/** CONSULTA Em consultório (correta) — a grade presencial que dá para reservar. */
+const CONSULTA_PRESENCIAL_ID = Number(process.env.FEEGOW_CONSULTA_PRESENCIAL_ID || 44)
 
 export interface AgendaOption {
   data: string
@@ -224,18 +225,25 @@ async function loadKind(
   return normalizeSchedule(unwrapSchedule(raw) as FeegowRawSchedule)
 }
 
+export async function loadBookingOffers(now = new Date()) {
+  const [presencial, online] = await Promise.all([
+    loadKind('P', { procedimento_id: CONSULTA_PRESENCIAL_ID }),
+    loadKind('P', { procedimento_id: CONSULTA_ONLINE_ID }),
+  ])
+  return {
+    presencial: morningAndAfternoon(presencial, now),
+    online: morningAndAfternoon(online, now),
+  }
+}
+
 /** Bloco para o prompt. Vazio se o Feegow não responder — a conversa segue. */
 export async function agendaContextBlock(transcript = ''): Promise<string> {
   const now = new Date()
   const parts: string[] = []
   try {
-    const [presencial, online, rooms] = await Promise.all([
-      loadKind('E', { especialidade_id: ESPECIALIDADE_ID }),
-      loadKind('P', { procedimento_id: CONSULTA_ONLINE_ID }),
-      loadRooms(),
-    ])
-    const presencialPair = morningAndAfternoon(presencial, now)
-    const onlinePair = morningAndAfternoon(online, now)
+    const [offers, rooms] = await Promise.all([loadBookingOffers(now), loadRooms()])
+    const presencialPair = offers.presencial
+    const onlinePair = offers.online
     parts.push(
       formatAgendaOptions(
         [presencialPair.morning, presencialPair.afternoon].filter(

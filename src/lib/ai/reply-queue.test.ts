@@ -57,6 +57,9 @@ vi.mock('./agenda-context', () => ({
   agendaContextBlock: async () => '',
   withAgenda: (prompt: string | null) => prompt ?? '',
 }))
+vi.mock('./reserve-slot', () => ({
+  reserveIfChosen: async () => '',
+}))
 vi.mock('./generate', () => ({ generateReply: h.generateReply }))
 vi.mock('./usage', () => ({ logAiUsage: h.logAiUsage }))
 vi.mock('@/lib/flows/meta-send', () => ({

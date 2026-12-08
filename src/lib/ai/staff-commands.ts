@@ -16,6 +16,7 @@
 import { supabaseAdmin } from './admin-client'
 import { engineSendText } from '@/lib/flows/meta-send'
 import { searchAppointments } from '@/lib/feegow/service'
+import { markAppointmentPaid, paymentMethodFromText } from './reserve-slot'
 import { feegowClient } from '@/lib/feegow/client'
 import type { FeegowAppointment } from '@/lib/feegow/types'
 import { findExistingContact } from '@/lib/contacts/dedupe'
@@ -122,6 +123,10 @@ export async function handleStaffCommand(args: StaffCommandArgs): Promise<void> 
       return
     }
     const banMatch = lower.match(/^!retirar_ban\s+(\d[\d\s().-]*)$/)
+    if (lower.startsWith('!pago')) {
+      await reply(await confirmPayment(db, args.accountId, args.configOwnerUserId, lower))
+      return
+    }
     if (lower.startsWith('!retirar_ban')) {
       if (!banMatch) {
         await reply('❌ Informe um número válido: *!retirar_ban 85999999999*')
@@ -182,6 +187,7 @@ function commandList(): string {
     '*!relatorio_atendimento* — resumo das últimas 12h',
     '*!agenda_da_semana* — consultas de hoje a +7 dias',
     '*!retirar_ban <numero>* — reativa o bot para um cliente',
+    '*!pago <numero>* — confirma o pagamento no Feegow (PIX). Opcional: cartao, debito, dinheiro',
     '*!teste_paciente_novo* — testar o Grok como paciente novo',
     '*!teste_paciente_antigo* — testar o Grok como paciente antigo',
     '*!finalizar_teste* — encerra o teste e apaga a conversa de teste',
@@ -379,6 +385,88 @@ async function buildWeekAgenda(
     lines.push(`• ${a.data} às ${horario} — ${name}${encaixe}${where}`)
   }
   return lines.join('\n')
+}
+
+async function confirmPayment(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  userId: string,
+  command: string,
+): Promise<string> {
+  const match = command.match(/^!pago\s+(\d[\d\s().-]*)(?:\s+(\S+))?$/)
+  if (!match) return '❌ Use *!pago 85999999999* ou *!pago 85999999999 cartao*.'
+  const digits = normalizePhone(match[1])
+  if (!digits) return '❌ Informe o telefone do paciente.'
+  const variants = brMobileVariants(digits)
+  const { data: contacts } = await db
+    .from('contacts')
+    .select('id, name, phone')
+    .eq('account_id', accountId)
+    .in('phone', variants)
+    .limit(5)
+  const contact = contacts?.[0]
+  if (!contact) return '❌ Não achei um contato com esse telefone.'
+  const { data: appointments } = await db
+    .from('feegow_appointments')
+    .select('id, agendamento_id, data, horario, status')
+    .eq('account_id', accountId)
+    .eq('contact_id', contact.id)
+    .in('status', ['criado', 'reservado'])
+    .order('created_at', { ascending: false })
+    .limit(1)
+  const appt = appointments?.[0]
+  if (!appt?.agendamento_id) {
+    return '❌ Não há horário reservado aguardando pagamento para esse paciente.'
+  }
+  try {
+    const paid = await markAppointmentPaid({
+      bookingId: appt.agendamento_id as number,
+      amountCentavos: Number(process.env.FEEGOW_CONSULTA_VALOR_CENTAVOS || 35000),
+      paymentMethod: paymentMethodFromText(match[2] ?? 'pix'),
+    })
+    await db
+      .from('feegow_appointments')
+      .update({ status: 'pago' })
+      .eq('id', appt.id)
+    const { data: conv } = await db
+      .from('conversations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('contact_id', contact.id)
+      .limit(1)
+    if (conv?.[0]?.id) {
+      await engineSendText({
+        accountId,
+        userId,
+        conversationId: conv[0].id as string,
+        contactId: contact.id as string,
+        text: 'Pagamento confirmado. Sua consulta está marcada e a vaga foi confirmada no sistema.',
+      })
+    }
+    const when = `${appt.data} às ${String(appt.horario ?? '').slice(0, 5)}`
+    return `✅ Pagamento lançado no Feegow para ${contact.name || contact.phone}. Consulta ${when}. Recibo ${paid.paymentId ?? 'sem id'}.`
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'falha no Feegow'
+    return `❌ Reserva encontrada, mas o Feegow não aceitou o pagamento: ${message}`
+  }
+}
+
+function brMobileVariants(digits: string): string[] {
+  const out = new Set<string>([digits])
+  const national = digits.startsWith('55') ? digits.slice(2) : digits
+  out.add(national)
+  out.add(`55${national}`)
+  if (national.length === 11 && national[2] === '9') {
+    const without = `${national.slice(0, 2)}${national.slice(3)}`
+    out.add(without)
+    out.add(`55${without}`)
+  }
+  if (national.length === 10) {
+    const withNine = `${national.slice(0, 2)}9${national.slice(2)}`
+    out.add(withNine)
+    out.add(`55${withNine}`)
+  }
+  return [...out]
 }
 
 async function unbanContact(
