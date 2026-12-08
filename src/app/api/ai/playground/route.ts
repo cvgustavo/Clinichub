@@ -83,7 +83,10 @@ export async function POST(request: Request) {
       latestUserMessage(messages),
     )
     const systemPrompt = buildSystemPrompt({
-      userPrompt: withAgenda(config.systemPrompt, await agendaContextBlock()),
+      userPrompt: withAgenda(
+        config.systemPrompt,
+        await agendaContextBlock(messages.map((m) => m.content).join('\n')),
+      ),
       mode: 'auto_reply',
       knowledge,
     })

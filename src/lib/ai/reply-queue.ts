@@ -483,7 +483,10 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
     }
 
     const systemPrompt = buildSystemPrompt({
-      userPrompt: withAgenda(userPrompt, await agendaContextBlock()),
+      userPrompt: withAgenda(
+        userPrompt,
+        await agendaContextBlock(messages.map((m) => m.content).join('\n')),
+      ),
       mode: 'auto_reply',
       knowledge,
     })

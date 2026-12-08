@@ -35,15 +35,32 @@ export function nextOpenSlots(
   now = new Date(),
   limit = 4,
 ): AgendaOption[] {
+  return flattenFutureSlots(rows, now).slice(0, limit)
+}
+
+/** Um horário de manhã e um de tarde — os mais cedo de cada período. */
+export function morningAndAfternoon(
+  rows: FeegowSlotRow[],
+  now = new Date(),
+): { morning?: AgendaOption; afternoon?: AgendaOption } {
+  let morning: AgendaOption | undefined
+  let afternoon: AgendaOption | undefined
+  for (const opt of flattenFutureSlots(rows, now)) {
+    const hour = Number(opt.horario.slice(0, 2))
+    if (hour < 12 && !morning) morning = opt
+    if (hour >= 12 && !afternoon) afternoon = opt
+    if (morning && afternoon) break
+  }
+  return { morning, afternoon }
+}
+
+function flattenFutureSlots(rows: FeegowSlotRow[], now: Date): AgendaOption[] {
   const options: AgendaOption[] = []
-  const sorted = [...rows].sort((a, b) =>
-    `${a.data} ${a.horarios[0] ?? ''}`.localeCompare(`${b.data} ${b.horarios[0] ?? ''}`),
-  )
+  const sorted = [...rows].sort((a, b) => a.data.localeCompare(b.data))
   for (const row of sorted) {
     for (const horario of [...row.horarios].sort()) {
       if (!isFutureSlot(row.data, horario, now)) continue
       options.push({ data: row.data, horario: horario.slice(0, 5), localId: row.local_id })
-      if (options.length >= limit) return options
     }
   }
   return options
@@ -57,39 +74,127 @@ function isFutureSlot(isoDate: string, horario: string, now: Date): boolean {
   return slot.getTime() > now.getTime() + 30 * 60 * 1000
 }
 
+const WEEKDAYS = [
+  'domingo',
+  'segunda-feira',
+  'terça-feira',
+  'quarta-feira',
+  'quinta-feira',
+  'sexta-feira',
+  'sábado',
+] as const
+
+/** "próxima quinta-feira, dia 17/12" — nunca "17/12/2026". */
+export function humanizeSlotDate(iso: string, now: Date): string {
+  const [year, month, day] = iso.split('-').map(Number)
+  const slot = new Date(year, month - 1, day)
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const days = Math.round((slot.getTime() - today.getTime()) / 86_400_000)
+  const dd = String(day).padStart(2, '0')
+  const mm = String(month).padStart(2, '0')
+  const date = `dia ${dd}/${mm}`
+  if (days === 0) return `hoje, ${date}`
+  if (days === 1) return `amanhã, ${date}`
+  const weekday = WEEKDAYS[slot.getDay()]
+  const proxima = weekday.endsWith('o') ? 'próximo' : 'próxima'
+  if (days > 1 && days <= 14) return `${proxima} ${weekday}, ${date}`
+  return `${weekday}, ${date}`
+}
+
+export function extractCep(text: string): string | null {
+  const matches = text.match(/\b(\d{5})-?(\d{3})\b/g)
+  if (!matches?.length) return null
+  const last = matches[matches.length - 1].replace('-', '')
+  return last.length === 8 ? last : null
+}
+
+export interface CepAddress {
+  cep: string
+  rua: string
+  bairro: string
+  cidade: string
+  uf: string
+}
+
+export function formatCepBlock(address: CepAddress): string {
+  return [
+    `CEP consultado (${address.cep}):`,
+    `Rua: ${address.rua || 'não informada'}`,
+    `Bairro: ${address.bairro}`,
+    `Cidade: ${address.cidade}`,
+    `Estado: ${address.uf}`,
+    'Confirme rua, bairro, cidade e estado com a pessoa. O número ela precisa ter dito. Não peça bairro, cidade nem estado de novo.',
+  ].join('\n')
+}
+
+export async function lookupCep(cep: string): Promise<CepAddress | null> {
+  const res = await fetch(`https://viacep.com.br/ws/${cep}/json/`, {
+    signal: AbortSignal.timeout(8000),
+  })
+  if (!res.ok) return null
+  const body = (await res.json()) as {
+    erro?: boolean
+    logradouro?: string
+    bairro?: string
+    localidade?: string
+    uf?: string
+  }
+  if (body.erro || !body.localidade || !body.uf) return null
+  return {
+    cep: `${cep.slice(0, 5)}-${cep.slice(5)}`,
+    rua: body.logradouro ?? '',
+    bairro: body.bairro ?? '',
+    cidade: body.localidade,
+    uf: body.uf,
+  }
+}
+
+export function formatPeriodPair(
+  label: 'Presencial' | 'Online',
+  pair: { morning?: AgendaOption; afternoon?: AgendaOption },
+  rooms: Map<number, string>,
+  now: Date,
+): string {
+  const line = (period: 'Manhã' | 'Tarde', opt?: AgendaOption) => {
+    if (!opt) return `${period}: nenhum horário livre nos próximos 21 dias.`
+    const sala = rooms.get(opt.localId)
+    const where = sala ? ` — ${sala}` : ''
+    return `${period}: ${humanizeSlotDate(opt.data, now)}, às ${opt.horario}${where}`
+  }
+  return [
+    `${label} — ofereça estes dois, um de manhã e um de tarde. Copie a data humanizada. Nunca escreva DD/MM/AAAA.`,
+    line('Manhã', pair.morning),
+    line('Tarde', pair.afternoon),
+  ].join('\n')
+}
+
 export function formatAgendaOptions(
   presencial: AgendaOption[],
   online: AgendaOption[],
   rooms: Map<number, string>,
+  now = new Date(),
 ): string {
-  const line = (opt: AgendaOption, i: number) => {
-    const sala = rooms.get(opt.localId)
-    const where = sala ? ` — ${sala}` : ''
-    return `${i + 1}. ${toBrDate(opt.data)} às ${opt.horario}${where}`
-  }
   const parts = [
     'Horários livres do Dr. Gustavo, consultados agora no sistema. Use só estes. Não invente outro horário. Não transfira só porque a pessoa quer marcar.',
-    'Ao pedir consulta, ofereça pelo menos as duas primeiras opções do tipo pedido (presencial ou online). Se não disse o tipo, pergunte e já mostre duas de cada.',
-    'Depois que escolher, colete o que faltar: nome completo, data de nascimento e se é particular ou convênio. Não confirme a consulta ainda.',
+    'Sempre indique um horário de manhã e um de tarde, com a data humanizada do bloco abaixo (exemplo: próxima quinta-feira, dia 17/12).',
+    'Depois que a pessoa escolher, peça numa única mensagem o que faltar: nome completo, data de nascimento, CPF, rua, número e CEP. Não confirme a consulta ainda.',
+    'Não peça bairro, cidade nem estado. Quando houver um bloco "CEP consultado", confirme esses dados.',
     'Particular: a vaga só fica confirmada depois do pagamento. Diga que o link de pagamento será enviado na sequência. Não invente link.',
     'Convênio: confirme com a lista da base. Se não atender, diga não e cite os que atendemos.',
+    formatPeriodPair('Presencial', morningAndAfternoonFromOptions(presencial), rooms, now),
+    formatPeriodPair('Online', morningAndAfternoonFromOptions(online), rooms, now),
   ]
-  parts.push(
-    presencial.length
-      ? `Presencial:\n${presencial.map(line).join('\n')}`
-      : 'Presencial: nenhum horário livre nos próximos 21 dias.',
-  )
-  parts.push(
-    online.length
-      ? `Online:\n${online.map(line).join('\n')}`
-      : 'Online: nenhum horário livre nos próximos 21 dias.',
-  )
   return parts.join('\n\n')
 }
 
-function toBrDate(iso: string): string {
-  const [year, month, day] = iso.split('-')
-  return `${day}/${month}/${year}`
+function morningAndAfternoonFromOptions(options: AgendaOption[]): {
+  morning?: AgendaOption
+  afternoon?: AgendaOption
+} {
+  return {
+    morning: options.find((opt) => Number(opt.horario.slice(0, 2)) < 12),
+    afternoon: options.find((opt) => Number(opt.horario.slice(0, 2)) >= 12),
+  }
 }
 
 async function loadRooms(): Promise<Map<number, string>> {
@@ -119,22 +224,48 @@ async function loadKind(
 }
 
 /** Bloco para o prompt. Vazio se o Feegow não responder — a conversa segue. */
-export async function agendaContextBlock(): Promise<string> {
+export async function agendaContextBlock(transcript = ''): Promise<string> {
+  const now = new Date()
+  const parts: string[] = []
   try {
     const [presencial, online, rooms] = await Promise.all([
       loadKind('E', { especialidade_id: ESPECIALIDADE_ID }),
       loadKind('P', { procedimento_id: CONSULTA_ONLINE_ID }),
       loadRooms(),
     ])
-    return formatAgendaOptions(
-      nextOpenSlots(presencial, new Date(), 4),
-      nextOpenSlots(online, new Date(), 2),
-      rooms,
+    const presencialPair = morningAndAfternoon(presencial, now)
+    const onlinePair = morningAndAfternoon(online, now)
+    parts.push(
+      formatAgendaOptions(
+        [presencialPair.morning, presencialPair.afternoon].filter(
+          (opt): opt is AgendaOption => Boolean(opt),
+        ),
+        [onlinePair.morning, onlinePair.afternoon].filter(
+          (opt): opt is AgendaOption => Boolean(opt),
+        ),
+        rooms,
+        now,
+      ),
     )
   } catch (err) {
     console.warn('[ai agenda] slots unavailable:', err)
-    return ''
   }
+
+  const cep = extractCep(transcript)
+  if (cep) {
+    try {
+      const address = await lookupCep(cep)
+      parts.push(
+        address
+          ? formatCepBlock(address)
+          : `CEP ${cep} não foi encontrado. Peça o CEP de novo. Não invente bairro, cidade nem estado.`,
+      )
+    } catch (err) {
+      console.warn('[ai agenda] cep lookup failed:', err)
+    }
+  }
+
+  return parts.filter(Boolean).join('\n\n')
 }
 
 export function withAgenda(userPrompt: string | null, agenda: string): string {
