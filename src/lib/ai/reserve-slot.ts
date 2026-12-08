@@ -72,7 +72,7 @@ export async function reserveChosenSlot(input: {
   phone: string
   name: string
   choice: BookableSlot
-}): Promise<{ agendamentoId: number; pacienteId: number } | { error: string }> {
+}): Promise<{ agendamentoId: number; pacienteId: number }> {
   const { data: existing } = await input.db
     .from('feegow_appointments')
     .select('agendamento_id, status')
