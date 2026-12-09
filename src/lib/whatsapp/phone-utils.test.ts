@@ -220,6 +220,13 @@ describe("phoneVariants", () => {
     expect(new Set(out).size).toBe(out.length);
   });
 
+  it("treats a Brazilian mobile with or without the extra 9 and country code as the same number", () => {
+    expect(phonesMatch("85999753849", "558599753849")).toBe(true)
+    expect(phoneVariants("85999753849")).toContain("558599753849")
+    expect(phoneVariants("558599753849")).toContain("85999753849")
+    expect(phonesMatch("37063949836", "85999753849")).toBe(false)
+  })
+
   it("returns just the original when the number is too short for any CC slice", () => {
     // 1-char input is shorter than all ccLen values; both loops skip.
     expect(phoneVariants("1")).toEqual(["1"]);

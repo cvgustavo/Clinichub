@@ -25,7 +25,8 @@ export function phonesMatch(phone1: string, phone2: string): boolean {
   const n1 = normalizePhone(phone1)
   const n2 = normalizePhone(phone2)
   if (n1 === n2) return true
-  return isTrunkZeroVariant(n1, n2)
+  if (isTrunkZeroVariant(n1, n2)) return true
+  return brazilianMobilesMatch(n1, n2)
 }
 
 const MIN_TRUNK_MATCH_DIGITS = 8
@@ -136,7 +137,43 @@ export function phoneVariants(sanitized: string): string[] {
     }
   }
 
+  for (const variant of brazilianMobileVariants(sanitized)) push(variant)
+
   return [...seen]
+}
+
+/**
+ * Brazilian mobiles are stored by WhatsApp without the extra 9, while
+ * staff type the number with it and often without the 55. Both are the
+ * same handset. Only applied when the digits already look like a BR
+ * mobile, so other countries are left alone.
+ */
+function brazilianMobileKey(digits: string): string | null {
+  let national = digits
+  if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+    national = digits.slice(2)
+  }
+  if (national.length !== 10 && national.length !== 11) return null
+  const ddd = Number(national.slice(0, 2))
+  if (ddd < 11 || ddd > 99) return null
+  if (national.length === 11) {
+    if (national[2] !== '9') return null
+    return `${national.slice(0, 2)}${national.slice(3)}`
+  }
+  return national
+}
+
+function brazilianMobilesMatch(left: string, right: string): boolean {
+  const a = brazilianMobileKey(left)
+  const b = brazilianMobileKey(right)
+  return Boolean(a && b && a === b)
+}
+
+function brazilianMobileVariants(digits: string): string[] {
+  const key = brazilianMobileKey(digits)
+  if (!key) return []
+  const withNine = `${key.slice(0, 2)}9${key.slice(2)}`
+  return [key, `55${key}`, withNine, `55${withNine}`]
 }
 
 /**
