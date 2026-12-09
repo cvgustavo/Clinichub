@@ -20,3 +20,22 @@ export function brPhoneVariants(digits: string): string[] {
   }
   return [...out]
 }
+
+/** Oito dígitos do assinante, sem DDI, DDD e sem o nono dígito. */
+export function subscriberDigits(digits: string): string | null {
+  let national = digits.replace(/\D/g, '')
+  if (national.startsWith('55') && national.length >= 12) national = national.slice(2)
+  if (national.length === 11 && national[2] === '9') {
+    national = `${national.slice(0, 2)}${national.slice(3)}`
+  }
+  if (national.length === 10) return national.slice(2)
+  if (national.length === 8) return national
+  return null
+}
+
+/** Quatro dígitos do meio do assinante. Iguais com ou sem o nono dígito. */
+export function phoneMiddle4(digits: string): string | null {
+  const subscriber = subscriberDigits(digits)
+  if (!subscriber) return null
+  return subscriber.slice(2, 6)
+}

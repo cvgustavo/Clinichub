@@ -22,7 +22,7 @@ import {
   fromFeegowDate,
   toFeegowDate,
 } from './client';
-import { brPhoneVariants } from './phone';
+import { brPhoneVariants, phoneMiddle4 } from './phone';
 import { nameScore, phonesSimilar, pickNameMatch, type NameCandidate } from './patient-match';
 import type { FeegowAppointment, FeegowSlotRow } from './types';
 
@@ -373,9 +373,10 @@ function patientChartScore(row: {
 /** A ficha completa fica ligada ao WhatsApp; a duplicata incompleta solta. */
 /**
  * Procura uma ficha já existente antes de criar outra.
- * Telefone: a API só aceita o número exato, então tentamos as variantes
- * (com/sem 55 e com/sem o nono dígito). Nome: a Feegow ignora filtro por
- * nome; buscamos no cache sincronizado e confirmamos a ficha na API.
+ * Telefone: a API só aceita o número inteiro (4 dígitos no meio voltam
+ * vazio). Tentamos as variantes e, se falhar, os 4 dígitos do meio nas
+ * fichas já sincronizadas. O nome escolhe a ficha entre esses resultados
+ * e a API confirma o paciente_id. Quatro dígitos sozinhos não bastam.
  */
 export async function lookupPatient(
   db: SupabaseClient,
@@ -399,6 +400,11 @@ export async function lookupPatient(
       if (picked === 'ambiguous') return { status: 'ambiguous', names: unique.map((row) => row.nome) };
       if (picked) return { status: 'found', ...picked };
     }
+  }
+
+  if (phone && nome) {
+    const byFragment = await lookupByMiddleDigits(db, accountId, phone, nome);
+    if (byFragment.status !== 'missing') return byFragment;
   }
 
   if (!nome) return { status: 'missing' };
@@ -440,6 +446,57 @@ export async function lookupPatient(
     };
   } catch (err) {
     console.warn('[feegow] name confirm failed:', err);
+    return { status: 'found', ...picked };
+  }
+}
+
+async function lookupByMiddleDigits(
+  db: SupabaseClient,
+  accountId: string,
+  phone: string,
+  nome: string
+): Promise<PatientLookup> {
+  const middle = phoneMiddle4(phone);
+  if (!middle) return { status: 'missing' };
+  const { data } = await db
+    .from('feegow_patients')
+    .select('paciente_id, nome_completo, phone')
+    .eq('account_id', accountId)
+    .ilike('phone', `%${middle}%`)
+    .limit(20);
+  const candidates: NameCandidate[] = (data ?? []).map((row) => ({
+    pacienteId: row.paciente_id as number,
+    nome: (row.nome_completo as string) || '',
+    phone: row.phone as string | null,
+  }));
+  if (candidates.length === 0) return { status: 'missing' };
+  const picked = pickNameMatch(nome, candidates, phone);
+  if (picked === 'ambiguous') {
+    return { status: 'ambiguous', names: candidates.map((row) => row.nome).filter(Boolean).slice(0, 4) };
+  }
+  if (!picked) return { status: 'missing' };
+  return confirmChart(nome, phone, picked);
+}
+
+async function confirmChart(
+  nome: string,
+  phone: string | undefined,
+  picked: { pacienteId: number; nome: string; phoneDiffers: boolean }
+): Promise<PatientLookup> {
+  try {
+    const live = await feegowClient.searchPatient({ paciente_id: picked.pacienteId });
+    if (live && nameScore(nome, live.nome) < 0.67) return { status: 'missing' };
+    const livePhone = [live?.celulares, live?.telefones]
+      .flat()
+      .find((value) => value && digitsOnly(value).length >= 8);
+    return {
+      status: 'found',
+      pacienteId: picked.pacienteId,
+      nome: live?.nome || picked.nome,
+      phoneDiffers: Boolean(phone && livePhone && !phonesSimilar(phone, livePhone)),
+    };
+  } catch (err) {
+    console.warn('[feegow] chart confirm failed:', err);
     return { status: 'found', ...picked };
   }
 }

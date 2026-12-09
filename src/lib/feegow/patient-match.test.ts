@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { phoneMiddle4 } from './phone'
 import {
   nameScore,
   phonesSimilar,
@@ -27,6 +28,11 @@ describe('patient identity match', () => {
         { pacienteId: 2, nome: 'Maria Silva Souza', phone: '85988888888' },
       ], '85977777777'),
     ).toBe('ambiguous')
+  })
+
+  it('uses the same four middle digits with or without the ninth digit', () => {
+    expect(phoneMiddle4('558599634538')).toBe('6345')
+    expect(phoneMiddle4('85999634538')).toBe('6345')
   })
 
   it('sees the ninth digit as the same phone', () => {
