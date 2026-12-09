@@ -23,6 +23,7 @@ import {
   toFeegowDate,
 } from './client';
 import { brPhoneVariants } from './phone';
+import { nameScore, phonesSimilar, pickNameMatch, type NameCandidate } from './patient-match';
 import type { FeegowAppointment, FeegowSlotRow } from './types';
 
 /** Catálogos servidos por /api/v1/feegow/catalog/[kind]. */
@@ -200,7 +201,14 @@ export interface EnsurePatientResult {
   paciente_id: number;
   created: boolean;
   nome?: string;
+  /** O telefone do WhatsApp não é o da ficha. */
+  phoneDiffers?: boolean;
 }
+
+export type PatientLookup =
+  | { status: 'found'; pacienteId: number; nome?: string; phoneDiffers: boolean }
+  | { status: 'ambiguous'; names: string[] }
+  | { status: 'missing' };
 
 /**
  * Garante que o paciente existe na Feegow e no cache local.
@@ -299,6 +307,20 @@ export async function ensurePatient(
     }
   }
 
+  const lookedUp = await lookupPatient(db, accountId, input);
+  if (lookedUp.status === 'found') {
+    await linkPatientToContact(db, accountId, lookedUp.pacienteId, input.contactId);
+    return {
+      paciente_id: lookedUp.pacienteId,
+      created: false,
+      nome: lookedUp.nome,
+      phoneDiffers: lookedUp.phoneDiffers,
+    };
+  }
+  if (lookedUp.status === 'ambiguous') {
+    throw new Error(`Mais de uma ficha parecida no Feegow: ${lookedUp.names.join(', ')}`);
+  }
+
   // 4. Cria (exige nome).
   if (!input.nome) {
     throw new FeegowPatientNotFoundError();
@@ -349,6 +371,106 @@ function patientChartScore(row: {
 }
 
 /** A ficha completa fica ligada ao WhatsApp; a duplicata incompleta solta. */
+/**
+ * Procura uma ficha já existente antes de criar outra.
+ * Telefone: a API só aceita o número exato, então tentamos as variantes
+ * (com/sem 55 e com/sem o nono dígito). Nome: a Feegow ignora filtro por
+ * nome; buscamos no cache sincronizado e confirmamos a ficha na API.
+ */
+export async function lookupPatient(
+  db: SupabaseClient,
+  accountId: string,
+  input: EnsurePatientInput
+): Promise<PatientLookup> {
+  const phone = input.phone ? digitsOnly(input.phone) : undefined;
+  const nome = input.nome?.trim();
+
+  if (phone) {
+    const hits = await listByPhoneVariants(phone);
+    const unique = dedupeCandidates(hits);
+    if (!nome && unique.length === 1) {
+      return { status: 'found', pacienteId: unique[0].pacienteId, nome: unique[0].nome, phoneDiffers: false };
+    }
+    if (!nome && unique.length > 1) {
+      return { status: 'ambiguous', names: unique.map((row) => row.nome) };
+    }
+    if (nome && unique.length > 0) {
+      const picked = pickNameMatch(nome, unique, phone);
+      if (picked === 'ambiguous') return { status: 'ambiguous', names: unique.map((row) => row.nome) };
+      if (picked) return { status: 'found', ...picked };
+    }
+  }
+
+  if (!nome) return { status: 'missing' };
+  const tokens = nome
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((token) => token.length >= 4)
+    .slice(0, 2);
+  if (tokens.length === 0) return { status: 'missing' };
+  const filter = tokens.map((token) => `nome_completo.ilike.*${token.replace(/[%*,.()]/g, '')}*`).join(',');
+  const { data } = await db
+    .from('feegow_patients')
+    .select('paciente_id, nome_completo, phone')
+    .eq('account_id', accountId)
+    .or(filter)
+    .limit(8);
+  const candidates: NameCandidate[] = (data ?? []).map((row) => ({
+    pacienteId: row.paciente_id as number,
+    nome: (row.nome_completo as string) || '',
+    phone: row.phone as string | null,
+  }));
+  const picked = pickNameMatch(nome, candidates, phone);
+  if (picked === 'ambiguous') return { status: 'ambiguous', names: candidates.map((row) => row.nome) };
+  if (!picked) return { status: 'missing' };
+
+  try {
+    const live = await feegowClient.searchPatient({ paciente_id: picked.pacienteId });
+    if (live && nameScore(nome, live.nome) < 0.67) return { status: 'missing' };
+    const livePhone = [live?.celulares, live?.telefones]
+      .flat()
+      .find((value) => value && digitsOnly(value).length >= 8);
+    return {
+      status: 'found',
+      pacienteId: picked.pacienteId,
+      nome: live?.nome || picked.nome,
+      phoneDiffers: Boolean(phone && livePhone && !phonesSimilar(phone, livePhone)),
+    };
+  } catch (err) {
+    console.warn('[feegow] name confirm failed:', err);
+    return { status: 'found', ...picked };
+  }
+}
+
+async function listByPhoneVariants(phone: string): Promise<NameCandidate[]> {
+  const variants = brPhoneVariants(phone).slice(0, 6);
+  const lists = await Promise.all(
+    variants.map(async (telefone) => {
+      try {
+        return await feegowClient.listPatients({ telefone, limit: 3 });
+      } catch (err) {
+        console.warn('[feegow] patient list by phone failed:', err);
+        return [];
+      }
+    })
+  );
+  return lists.flat().map((row) => ({
+    pacienteId: row.patient_id,
+    nome: row.nome,
+    phone: row.celular,
+  }));
+}
+
+function dedupeCandidates(rows: NameCandidate[]): NameCandidate[] {
+  const seen = new Map<number, NameCandidate>();
+  for (const row of rows) {
+    if (!seen.has(row.pacienteId)) seen.set(row.pacienteId, row);
+  }
+  return [...seen.values()];
+}
+
 async function linkPatientToContact(
   db: SupabaseClient,
   accountId: string,

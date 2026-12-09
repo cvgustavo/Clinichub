@@ -28,6 +28,7 @@ import type {
   FeegowLocal,
   FeegowMotive,
   FeegowPatientSearchResult,
+  FeegowPatientSummary,
   FeegowProcedure,
   FeegowProfessional,
   FeegowRawSchedule,
@@ -258,6 +259,28 @@ export const feegowClient = {
     );
     if (!res.success) return null;
     return res.content;
+  },
+
+  /**
+   * GET /patient/list — filtra por telefone ou CPF exatos.
+   * `nome` é ignorado pela Feegow (devolve a primeira página da clínica).
+   */
+  async listPatients(params: {
+    telefone?: string
+    cpf?: string
+    limit?: number
+    offset?: number
+  }): Promise<FeegowPatientSummary[]> {
+    const res = await feegowRequest<FeegowPatientSummary[]>('/patient/list', {
+      query: {
+        telefone: params.telefone,
+        cpf: params.cpf,
+        limit: params.limit ?? 5,
+        offset: params.offset ?? 0,
+      },
+    })
+    if (!res.success || !Array.isArray(res.content)) return []
+    return res.content
   },
 
   /** POST /patient/edit — atualiza cadastro existente. */

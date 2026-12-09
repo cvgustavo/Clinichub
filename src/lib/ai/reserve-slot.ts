@@ -1,8 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { loadBookingCatalog, type AgendaOption } from './agenda-context'
-import { createAppointment, ensurePatient } from '@/lib/feegow/service'
+import { createAppointment, ensurePatient, lookupPatient } from '@/lib/feegow/service'
 import { feegowClient } from '@/lib/feegow/client'
 import { brPhoneVariants } from '@/lib/feegow/phone'
+import { saysReturningPatient } from '@/lib/feegow/patient-match'
 
 
 export const RESERVE_PROFISSIONAL_ID = Number(process.env.FEEGOW_AGENDA_PROFISSIONAL_ID || 5249)
@@ -161,6 +162,7 @@ export async function reserveChosenSlot(input: {
   name: string
   choice: BookableSlot
   cpf?: string
+  pacienteId?: number
 }): Promise<{ agendamentoId: number; pacienteId: number }> {
   const { data: existing } = await input.db
     .from('feegow_appointments')
@@ -178,12 +180,14 @@ export async function reserveChosenSlot(input: {
     }
   }
 
-  const patient = await ensurePatient(input.db, input.accountId, {
-    nome: input.name,
-    phone: input.phone,
-    cpf: input.cpf,
-    contactId: input.contactId,
-  })
+  const patient = input.pacienteId
+    ? { paciente_id: input.pacienteId }
+    : await ensurePatient(input.db, input.accountId, {
+        nome: input.name,
+        phone: input.phone,
+        cpf: input.cpf,
+        contactId: input.contactId,
+      })
   const created = await createAppointment(input.db, input.accountId, {
     paciente_id: patient.paciente_id,
     profissional_id: RESERVE_PROFISSIONAL_ID,
@@ -276,11 +280,34 @@ export async function reserveIfChosen(input: {
   }
   const cpf = extractCpf(input.transcript) ?? undefined
   const name = extractPatientName(input.transcript, (contact?.name as string | null) ?? null)
+  const lookedUp = await lookupPatient(input.db, input.accountId, {
+    nome: name ?? undefined,
+    phone,
+    cpf,
+    contactId: input.contactId,
+  })
+  if (lookedUp.status === 'ambiguous') {
+    return escalate(
+      `Mais de uma ficha parecida: ${lookedUp.names.join(', ')}. Não criei cadastro novo.`,
+      'Encontrei mais de um cadastro parecido. Já chamei a equipe para confirmar qual é o seu.',
+    )
+  }
+  if (lookedUp.status === 'missing' && saysReturningPatient(input.transcript)) {
+    return escalate(
+      'A pessoa indicou que já é paciente, mas a API não achou ficha pelo telefone nem por nome parecido. Não criei cadastro novo. O telefone do WhatsApp pode estar errado.',
+      'Não encontrei seu cadastro com esse telefone. Já chamei a equipe para localizar sua ficha e te responder por aqui.',
+    )
+  }
+  const phoneNote =
+    lookedUp.status === 'found' && lookedUp.phoneDiffers
+      ? ` Ficha ${lookedUp.pacienteId} encontrada pelo nome; o telefone do WhatsApp difere do cadastro.`
+      : ''
   const existingVisit = await findFutureVisit({
     db: input.db,
     accountId: input.accountId,
     phone,
     cpf,
+    pacienteId: lookedUp.status === 'found' ? lookedUp.pacienteId : undefined,
   })
   const already =
     existingVisit && existingVisit.data !== choice.data
@@ -288,7 +315,7 @@ export async function reserveIfChosen(input: {
       : ''
   if (INSURANCE.test(input.transcript)) {
     return escalate(
-      `Paciente pediu convênio. Horário desejado: ${choice.kind} ${choice.data} às ${choice.horario}.${already} Não reservei como particular. Confirme a vaga no Feegow no plano certo.`,
+      `Paciente pediu convênio. Horário desejado: ${choice.kind} ${choice.data} às ${choice.horario}.${already}${phoneNote} Não reservei como particular. Confirme a vaga no Feegow no plano certo.`,
       'Vou pedir para a equipe confirmar essa vaga no seu convênio. Ela te responde por aqui.',
     )
   }
@@ -313,11 +340,12 @@ export async function reserveIfChosen(input: {
       name,
       choice,
       cpf,
+      pacienteId: lookedUp.status === 'found' ? lookedUp.pacienteId : undefined,
     })
     return {
       ...EMPTY_OUTCOME,
       note: [
-        `RESERVA FEITA no Feegow. agendamento_id ${reserved.agendamentoId}. paciente_id ${reserved.pacienteId}.`,
+        `RESERVA FEITA no Feegow. agendamento_id ${reserved.agendamentoId}. paciente_id ${reserved.pacienteId}.${phoneNote}`,
         `Horário ${choice.kind} ${choice.data} às ${choice.horario}, sala ${choice.localId}.`,
         'Diga que o horário está reservado e aguardando pagamento. Não ofereça esse horário de novo. Continue a coleta e a confirmação dos dados.',
       ].join(' '),
@@ -337,9 +365,10 @@ async function findFutureVisit(input: {
   accountId: string
   phone: string
   cpf?: string
+  pacienteId?: number
 }): Promise<{ data: string; horario: string } | null> {
   try {
-    let pacienteId: number | null = null
+    let pacienteId: number | null = input.pacienteId ?? null
     const { data: cached } = await input.db
       .from('feegow_patients')
       .select('paciente_id, nome_completo, cpf, data_nascimento')
@@ -351,7 +380,7 @@ async function findFutureVisit(input: {
         (row.cpf ? 4 : 0) + ((row.nome_completo ?? '').trim().split(/\s+/).length >= 3 ? 1 : 0)
       return score(b) - score(a)
     })[0]
-    if (best?.paciente_id) pacienteId = best.paciente_id as number
+    if (!pacienteId && best?.paciente_id) pacienteId = best.paciente_id as number
     if (!pacienteId && input.cpf) {
       const found = await feegowClient.searchPatient({ paciente_cpf: input.cpf })
       pacienteId = found?.id ?? null
