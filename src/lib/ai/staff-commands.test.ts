@@ -6,6 +6,7 @@ const h = vi.hoisted(() => ({
   searchAppointments: vi.fn(),
   findExistingContact: vi.fn(),
   addContactTags: vi.fn(),
+  forceAiReply: vi.fn(),
   state: {
     /** Rows `isStaffContact` sees (`contact_tags` join shape). */
     staffTags: [] as { tags?: { name?: string } | null }[],
@@ -28,6 +29,8 @@ const h = vi.hoisted(() => ({
     convUpdates: [] as { payload: Record<string, unknown>; eqs: [string, unknown][] }[],
     /** messages deletes (test transcript cleanup). */
     messageDeletes: [] as { eqs: [string, unknown][]; like: [string, string] | null }[],
+    reapproachConv: null as { id: string; assigned_agent_id: string | null } | null,
+    reapproachMessage: null as { message_id: string; content_text: string } | null,
   },
 }))
 
@@ -53,6 +56,10 @@ vi.mock('@/lib/feegow/client', () => ({
 
 vi.mock('@/lib/contacts/dedupe', () => ({
   findExistingContact: h.findExistingContact,
+}))
+
+vi.mock('./reply-queue', () => ({
+  forceAiReply: h.forceAiReply,
 }))
 
 vi.mock('@/lib/api/v1/contacts', () => ({
@@ -152,6 +159,12 @@ function resolveCall(table: string, s: ChainSpec): unknown {
       h.state.convUpdates.push({ payload: s.updatePayload, eqs: s.eqs })
       return { data: null, error: null }
     }
+    if (s.eqs.some(([c]) => c === 'contact_id')) {
+      return {
+        data: h.state.reapproachConv ? [h.state.reapproachConv] : [],
+        error: null,
+      }
+    }
     if (s.order) {
       return { data: h.state.escalations, error: null }
     }
@@ -164,6 +177,12 @@ function resolveCall(table: string, s: ChainSpec): unknown {
         like: s.like,
       })
       return { data: null, error: null }
+    }
+    if (String(s.select).includes('content_text')) {
+      return {
+        data: h.state.reapproachMessage ? [h.state.reapproachMessage] : [],
+        error: null,
+      }
     }
     const count = h.state.messageCounts.length > 0 ? h.state.messageCounts.shift()! : 0
     return { data: [], count, error: null }
@@ -204,6 +223,10 @@ beforeEach(() => {
   h.state.tagDeletes = []
   h.state.convUpdates = []
   h.state.messageDeletes = []
+  h.state.reapproachConv = null
+  h.state.reapproachMessage = null
+  h.forceAiReply.mockReset()
+  h.forceAiReply.mockResolvedValue(undefined)
   h.engineSendText.mockReset()
   h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'm1' })
   h.searchAppointments.mockReset()
@@ -256,6 +279,7 @@ describe('handleStaffCommand', () => {
     await handleStaffCommand({ ...ARGS, text: '!comandos' })
     expect(lastReply()?.text).toContain('*!relatorio_atendimento*')
     expect(lastReply()?.text).toContain('*!agenda_da_semana*')
+    expect(lastReply()?.text).toContain('*!ban <numero>*')
     expect(lastReply()?.text).toContain('*!retirar_ban <numero>*')
   })
 
@@ -347,6 +371,88 @@ describe('handleStaffCommand', () => {
       },
     ])
     expect(lastReply()?.text).toContain('reativado para *Maria*')
+  })
+
+  it('bans a contact: tags them and disables the bot', async () => {
+    h.findExistingContact.mockResolvedValue({
+      id: 'contact-9',
+      name: 'Maria',
+      phone: '5511999999999',
+    })
+
+    await handleStaffCommand({ ...ARGS, text: '!ban 859997314567' })
+
+    expect(h.addContactTags).toHaveBeenCalledWith(
+      expect.anything(),
+      'acct-1',
+      'user-1',
+      'contact-9',
+      ['escalado_humano'],
+    )
+    expect(h.state.convUpdates).toEqual([
+      {
+        payload: { ai_autoreply_disabled: true },
+        eqs: [
+          ['contact_id', 'contact-9'],
+          ['account_id', 'acct-1'],
+        ],
+      },
+    ])
+    expect(lastReply()?.text).toContain('saiu do atendimento do IA')
+  })
+
+  it('reabordar sends the latest customer text to Grok now', async () => {
+    h.findExistingContact.mockResolvedValue({
+      id: 'contact-9',
+      name: 'João',
+      phone: '558585104750',
+    })
+    h.state.reapproachConv = { id: 'conv-9', assigned_agent_id: null }
+    h.state.reapproachMessage = {
+      message_id: 'wamid.joao',
+      content_text: 'Quando o Dr. Alessandrino atende?',
+    }
+
+    await handleStaffCommand({ ...ARGS, text: '!reabordar 558585104750' })
+
+    expect(h.forceAiReply).toHaveBeenCalledWith({
+      accountId: 'acct-1',
+      conversationId: 'conv-9',
+      contactId: 'contact-9',
+      configOwnerUserId: 'user-1',
+      inboundMessageId: 'wamid.joao',
+      text: 'Quando o Dr. Alessandrino atende?',
+    })
+    expect(lastReply()?.text).toContain('Reenviei a conversa de *João*')
+    expect(h.state.convUpdates).toEqual([
+      expect.objectContaining({
+        payload: { ai_autoreply_disabled: false },
+      }),
+    ])
+  })
+
+  it('does not reabordar a thread a human already owns', async () => {
+    h.findExistingContact.mockResolvedValue({
+      id: 'contact-9',
+      name: 'João',
+      phone: '558585104750',
+    })
+    h.state.reapproachConv = { id: 'conv-9', assigned_agent_id: 'agent-1' }
+
+    await handleStaffCommand({ ...ARGS, text: '!reabordar 558585104750' })
+
+    expect(h.forceAiReply).not.toHaveBeenCalled()
+    expect(lastReply()?.text).toContain('atendente humano')
+  })
+
+  it('rejects !reabordar without a number', async () => {
+    await handleStaffCommand({ ...ARGS, text: '!reabordar' })
+    expect(lastReply()?.text).toContain('Informe um número válido')
+  })
+
+  it('rejects !ban without a number', async () => {
+    await handleStaffCommand({ ...ARGS, text: '!ban' })
+    expect(lastReply()?.text).toContain('Informe um número válido')
   })
 
   it('rejects !retirar_ban without a number', async () => {

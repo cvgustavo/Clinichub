@@ -48,6 +48,12 @@ reiniciar o app.
 - [x] Migrations **061 + 062** aplicadas (Fase 0 + Feegow)
 - [x] Backfill `staff_role = 'practitioner'` para o dono conferido
 - [x] Migrations **063 + 064 + 065** aplicadas em 07/12/2026 (`supabase db push` concluído)
+- [ ] Migration **066** (retry da fila de IA) — aplicar **antes** do próximo rebuild:
+  ```bash
+  supabase db push --remote --dry-run
+  supabase db push --remote
+  ```
+  Sem a 066, o retry do Grok quebra o select da fila (`attempt_count` não existe).
 - [ ] (Opcional, 1 min) Conferir no SQL Editor:
   ```sql
   select to_regclass('public.ai_reply_queue');

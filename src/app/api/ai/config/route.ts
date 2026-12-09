@@ -205,6 +205,7 @@ export async function POST(request: Request) {
           systemPromptReturning: null,
           handoffCourtesyMessage: null,
           escalationNotifyPhones: [],
+          doctorNotifyPhone: null,
           isActive,
           autoReplyEnabled,
           autoReplyMaxPerConversation: maxPer,

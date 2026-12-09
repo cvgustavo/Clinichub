@@ -10,7 +10,9 @@
 //   !comandos                 — list this help
 //   !relatorio_atendimento    — last-12h activity report
 //   !agenda_da_semana         — Feegow appointments today → +7 days
+//   !ban <numero>             — stop the bot from replying to a customer
 //   !retirar_ban <numero>     — re-enable the bot for a customer
+//   !reabordar <numero>       — send the latest customer text to Grok now
 // ============================================================
 
 import { supabaseAdmin } from './admin-client'
@@ -122,17 +124,44 @@ export async function handleStaffCommand(args: StaffCommandArgs): Promise<void> 
       await reply(await buildWeekAgenda(db, args.accountId))
       return
     }
-    const banMatch = lower.match(/^!retirar_ban\s+(\d[\d\s().-]*)$/)
     if (lower.startsWith('!pago')) {
       await reply(await confirmPayment(db, args.accountId, args.configOwnerUserId, lower))
       return
     }
+    const unbanMatch = lower.match(/^!retirar_ban\s+(\d[\d\s().-]*)$/)
     if (lower.startsWith('!retirar_ban')) {
-      if (!banMatch) {
+      if (!unbanMatch) {
         await reply('❌ Informe um número válido: *!retirar_ban 85999999999*')
         return
       }
-      await reply(await unbanContact(db, args.accountId, banMatch[1]))
+      await reply(await unbanContact(db, args.accountId, unbanMatch[1]))
+      return
+    }
+    const reapproachMatch = lower.match(/^!reabordar\s+(\d[\d\s().-]*)$/)
+    if (lower.startsWith('!reabordar')) {
+      if (!reapproachMatch) {
+        await reply('❌ Informe um número válido: *!reabordar 85999999999*')
+        return
+      }
+      await reply(
+        await reapproachCustomer(
+          db,
+          args.accountId,
+          args.configOwnerUserId,
+          reapproachMatch[1]
+        )
+      )
+      return
+    }
+    const banMatch = lower.match(/^!ban\s+(\d[\d\s().-]*)$/)
+    if (lower.startsWith('!ban')) {
+      if (!banMatch) {
+        await reply('❌ Informe um número válido: *!ban 85999999999*')
+        return
+      }
+      await reply(
+        await banContact(db, args.accountId, args.configOwnerUserId, banMatch[1])
+      )
       return
     }
     if (lower === '!teste_paciente_novo') {
@@ -186,8 +215,10 @@ function commandList(): string {
     '*!comandos* — esta lista',
     '*!relatorio_atendimento* — resumo das últimas 12h',
     '*!agenda_da_semana* — consultas de hoje a +7 dias',
-    '*!retirar_ban <numero>* — reativa o bot para um cliente',
     '*!pago <paciente>* — nome ou telefone. Opcional no fim: pix, cartao, debito, dinheiro',
+    '*!ban <numero>* — tira o cliente do atendimento do IA',
+    '*!retirar_ban <numero>* — devolve o cliente ao atendimento do IA',
+    '*!reabordar <numero>* — manda a última mensagem do cliente ao Grok agora',
     '*!teste_paciente_novo* — testar o Grok como paciente novo',
     '*!teste_paciente_antigo* — testar o Grok como paciente antigo',
     '*!finalizar_teste* — encerra o teste e apaga a conversa de teste',
@@ -545,6 +576,111 @@ function brMobileVariants(digits: string): string[] {
     out.add(`55${withNine}`)
   }
   return [...out]
+}
+
+async function reapproachCustomer(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  auditUserId: string,
+  rawPhone: string
+): Promise<string> {
+  const digits = normalizePhone(rawPhone)
+  if (!digits) {
+    return '❌ Informe um número válido: *!reabordar 85999999999*'
+  }
+
+  const contact = await findExistingContact(db, accountId, digits)
+  if (!contact) {
+    return `❌ Nenhum contato encontrado para ${digits}.`
+  }
+
+  const { data: convs, error: convErr } = await db
+    .from('conversations')
+    .select('id, assigned_agent_id')
+    .eq('contact_id', contact.id)
+    .eq('account_id', accountId)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+  const conv = convs?.[0] as
+    | { id: string; assigned_agent_id: string | null }
+    | undefined
+  if (convErr || !conv) {
+    return `❌ *${contact.name ?? digits}* não tem conversa para reenviar.`
+  }
+  if (conv.assigned_agent_id) {
+    return `❌ *${contact.name ?? digits}* está com um atendente humano. Tire a atribuição no inbox antes de reenviar ao Grok.`
+  }
+
+  const { data: msgs, error: msgErr } = await db
+    .from('messages')
+    .select('message_id, content_text')
+    .eq('conversation_id', conv.id)
+    .eq('sender_type', 'customer')
+    .eq('content_type', 'text')
+    .order('created_at', { ascending: false })
+    .limit(1)
+  const msg = msgs?.[0] as
+    | { message_id: string | null; content_text: string | null }
+    | undefined
+  const text = msg?.content_text?.trim()
+  if (msgErr || !msg?.message_id || !text) {
+    return `❌ Não há mensagem de texto de *${contact.name ?? digits}* para reenviar.`
+  }
+
+  // Lift a ban so the next messages are answered too, not only this one.
+  const unbanned = await unbanContact(db, accountId, digits)
+  if (unbanned.startsWith('❌')) return unbanned
+
+  const { forceAiReply } = await import('./reply-queue')
+  try {
+    await forceAiReply({
+      accountId,
+      conversationId: conv.id,
+      contactId: contact.id,
+      configOwnerUserId: auditUserId,
+      inboundMessageId: msg.message_id,
+      text,
+    })
+  } catch (err) {
+    console.error('[staff commands] reapproach failed:', err)
+    return '❌ Não consegui reenviar ao Grok. Tente de novo em instantes.'
+  }
+
+  const name = contact.name ?? digits
+  return `🔁 Reenviei a conversa de *${name}* (${digits}) para o Grok. Se o provedor falhar, tento de novo sozinho.`
+}
+
+async function banContact(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  auditUserId: string,
+  rawPhone: string
+): Promise<string> {
+  const digits = normalizePhone(rawPhone)
+  if (!digits) {
+    return '❌ Informe um número válido: *!ban 85999999999*'
+  }
+
+  const contact = await findExistingContact(db, accountId, digits)
+  if (!contact) {
+    return `❌ Nenhum contato encontrado para ${digits}.`
+  }
+
+  // Same marker the automatic handoff uses, so !retirar_ban undoes it.
+  await addContactTags(db, accountId, auditUserId, contact.id, [ESCALATED_TAG])
+
+  const { error: convErr } = await db
+    .from('conversations')
+    .update({ ai_autoreply_disabled: true })
+    .eq('contact_id', contact.id)
+    .eq('account_id', accountId)
+  if (convErr) {
+    console.error('[staff commands] ban conversation update failed:', convErr)
+    return '❌ Não consegui tirar o cliente do atendimento (erro ao atualizar a conversa).'
+  }
+
+  const name = contact.name ?? digits
+  return `🚫 *${name}* (${digits}) saiu do atendimento do IA. As próximas mensagens ficam só para a equipe. Para devolver, envie *!retirar_ban ${digits}*.`
 }
 
 async function unbanContact(

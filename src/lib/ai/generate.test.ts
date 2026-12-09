@@ -12,6 +12,7 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
     systemPromptReturning: null,
     handoffCourtesyMessage: null,
     escalationNotifyPhones: [],
+    doctorNotifyPhone: null,
     isActive: true,
     autoReplyEnabled: false,
     autoReplyMaxPerConversation: 3,
@@ -47,6 +48,7 @@ describe('parseGeneration', () => {
     expect(parseGeneration('Hello there')).toEqual({
       text: 'Hello there',
       handoff: false,
+      alertDoctor: false,
       usage: null,
     })
   })
@@ -55,11 +57,24 @@ describe('parseGeneration', () => {
     expect(parseGeneration('[[HANDOFF]]')).toEqual({
       text: '',
       handoff: true,
+      alertDoctor: false,
       usage: null,
     })
     expect(parseGeneration('Let me get a human [[HANDOFF]]')).toEqual({
       text: 'Let me get a human',
       handoff: true,
+      alertDoctor: false,
+      usage: null,
+    })
+  })
+
+  it('strips a doctor alert without treating it as a handoff', () => {
+    expect(
+      parseGeneration('Não consigo orientar isso. Posso ajudar com horário? [[ALERTA_MEDICO]]'),
+    ).toEqual({
+      text: 'Não consigo orientar isso. Posso ajudar com horário?',
+      handoff: false,
+      alertDoctor: true,
       usage: null,
     })
   })
@@ -69,6 +84,7 @@ describe('parseGeneration', () => {
     expect(parseGeneration('Hi', usage)).toEqual({
       text: 'Hi',
       handoff: false,
+      alertDoctor: false,
       usage,
     })
   })
@@ -93,6 +109,7 @@ describe('generateReply — OpenAI', () => {
     expect(res).toEqual({
       text: 'Sure — happy to help!',
       handoff: false,
+      alertDoctor: false,
       usage: { promptTokens: 42, completionTokens: 8, totalTokens: 50 },
     })
     const [url, opts] = fetchMock.mock.calls[0]
@@ -152,6 +169,7 @@ describe('generateReply — Anthropic', () => {
     expect(res).toEqual({
       text: 'Hi there!',
       handoff: false,
+      alertDoctor: false,
       usage: { promptTokens: 30, completionTokens: 6, totalTokens: 36 },
     })
     const [url, opts] = fetchMock.mock.calls[0]
@@ -224,6 +242,7 @@ describe('generateReply — OpenAI-compatible', () => {
     expect(result).toEqual({
       text: 'Gateway reply',
       handoff: false,
+      alertDoctor: false,
       usage: { promptTokens: 12, completionTokens: 4, totalTokens: 16 },
     })
     const [url, opts] = fetchMock.mock.calls[0]

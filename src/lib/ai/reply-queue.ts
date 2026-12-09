@@ -23,6 +23,7 @@
 // drops the reply and the inbound stays in the inbox for a human).
 // ============================================================
 
+import { AiError } from './types'
 import { supabaseAdmin } from './admin-client'
 import { loadAiConfig } from './config'
 import { buildConversationContext } from './context'
@@ -82,10 +83,31 @@ export interface AiReplyQueueRow {
   status: 'pending' | 'processing'
   run_at: string
   claimed_at: string | null
+  /** Failed provider attempts already spent on this row. */
+  attempt_count?: number
+  last_error?: string | null
 }
 
 const ROW_SELECT =
-  'id, account_id, conversation_id, contact_id, config_owner_user_id, inbound_message_id, status, run_at, claimed_at'
+  'id, account_id, conversation_id, contact_id, config_owner_user_id, inbound_message_id, status, run_at, claimed_at, attempt_count, last_error'
+
+/** Immediate try plus five delayed retries (1 min, 5 min, 20 min, 1 h, 3 h). */
+export const MAX_AI_REPLY_ATTEMPTS = 6
+
+/** Wait after attempt 1, 2, 3, 4, 5 before the next try. */
+export const AI_REPLY_RETRY_BACKOFF_MS = [
+  60_000,
+  5 * 60_000,
+  20 * 60_000,
+  60 * 60_000,
+  3 * 60 * 60_000,
+]
+
+const PERMANENT_AI_ERROR_CODES = new Set([
+  'invalid_key',
+  'unsupported_provider',
+  'invalid_base_url',
+])
 
 /** Rows drained per cron invocation (mirrors the automations pinger). */
 export const DRAIN_BATCH_LIMIT = 50
@@ -212,6 +234,41 @@ export async function enqueueAiReply(args: EnqueueAiReplyArgs): Promise<void> {
   } catch (err) {
     console.error('[ai auto-reply] enqueue failed:', err)
   }
+}
+
+/**
+ * Staff command `!reabordar`: send the customer's latest text to Grok
+ * now, without waiting for another inbound message. Skips the
+ * assignment, pause and per-conversation cap — the human asked for
+ * this reply. Still no-ops when AI is off.
+ */
+export async function forceAiReply(args: EnqueueAiReplyArgs): Promise<void> {
+  const db = supabaseAdmin()
+  const now = new Date().toISOString()
+  const { data: rowId, error: upsertErr } = await db.rpc('upsert_ai_reply_row', {
+    p_account_id: args.accountId,
+    p_conversation_id: args.conversationId,
+    p_contact_id: args.contactId,
+    p_config_owner_user_id: args.configOwnerUserId,
+    p_inbound_message_id: args.inboundMessageId,
+    p_run_at: now,
+  })
+  if (upsertErr || !rowId) {
+    console.error('[ai reply queue] reapproach upsert failed:', upsertErr)
+    throw new Error('upsert failed')
+  }
+
+  await showTypingIndicator(db, args.accountId, args.inboundMessageId)
+
+  const { data: claimed } = await db.rpc('claim_ai_reply_row', {
+    p_row_id: rowId,
+    p_now: now,
+  })
+  if (!claimed) return
+
+  const row = await fetchQueueRow(rowId as string)
+  if (!row) return
+  await runQueuedReply(row, { force: true })
 }
 
 /**
@@ -363,12 +420,17 @@ async function fetchQueueRow(rowId: string): Promise<AiReplyQueueRow | null> {
 
 /**
  * Run one claimed queue row through the reply pipeline. Owns its
- * try/catch and never throws; the row is deleted on every exit path so
- * a completed burst can never re-run — only a dead process (no finally)
- * leaves a 'processing' row behind, which the pinger's requeue-stalled
- * pass recovers.
+ * try/catch and never throws. A finished burst (sent, handed off, or
+ * gated) deletes the row. A transient provider error puts the row back
+ * to `pending` with a future `run_at` so `/api/ai-reply/cron` retries
+ * it — a dead process (no finally) still leaves a 'processing' row,
+ * which the pinger's requeue-stalled pass recovers.
  */
-export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
+export async function runQueuedReply(
+  row: AiReplyQueueRow,
+  opts: { force?: boolean } = {}
+): Promise<void> {
+  const force = opts.force === true
   const db = supabaseAdmin()
   const {
     account_id: accountId,
@@ -377,6 +439,8 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
     config_owner_user_id: configOwnerUserId,
     inbound_message_id: inboundMessageId,
   } = row
+
+  let retryError: string | null = null
 
   try {
     const config = await loadAiConfig(db, accountId)
@@ -390,11 +454,12 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
       .eq('id', conversationId)
       .maybeSingle()
     if (convErr || !conv) return
-    if (conv.assigned_agent_id) return // a human owns this thread
-    if (conv.ai_autoreply_disabled) return // handed off / turned off here
+    // A staff !reabordar already decided this thread should be answered.
+    if (!force && conv.assigned_agent_id) return // a human owns this thread
+    if (!force && conv.ai_autoreply_disabled) return // handed off / turned off here
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    if (!force && conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
 
     // Same stand-down as enqueue: message-level automations may have
     // been activated while the row waited.
@@ -405,7 +470,7 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
       .eq('is_active', true)
       .in('trigger_type', ['new_message_received', 'keyword_match'])
       .limit(1)
-    if (autoResponders && autoResponders.length > 0) return
+    if (!force && autoResponders && autoResponders.length > 0) return
 
     // Router (Fase 1): classify the contact. Returning patients get the
     // dedicated persona + their Feegow context; new patients keep the
@@ -497,7 +562,7 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
       knowledge,
     })
 
-    const { text, handoff, usage } = await generateReply({
+    const { text, handoff, alertDoctor, usage } = await generateReply({
       config,
       systemPrompt,
       messages,
@@ -516,6 +581,22 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
       model: config.model,
       usage,
     })
+
+    if (alertDoctor && !handoff && text && !route.testMode) {
+      // Clinical ping only — the bot stays in the conversation and the
+      // patient-facing text (below) offers other, non-clinical help.
+      await notifyDoctor({
+        db,
+        accountId,
+        configOwnerUserId,
+        doctorPhone: config.doctorNotifyPhone,
+        contactName: route.contactName,
+        summary: buildHandoffSummary({
+          messages,
+          replyCount: conv.ai_reply_count ?? 0,
+        }),
+      })
+    }
 
     if (handoff || !text) {
       // Test mode: no real handoff side effects — the staff contact
@@ -585,23 +666,26 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
     // one UPDATE, so concurrent inbounds can never overshoot the cap. If
     // another inbound just took the last slot, `claimed` is false and we
     // skip the send. (We consume a slot slightly before the send lands —
-    // fail-safe: under-reply rather than over-reply.)
-    const { data: claimed, error: claimErr } = await db.rpc(
-      'claim_ai_reply_slot',
-      {
-        conversation_id: conversationId,
-        max_replies: config.autoReplyMaxPerConversation,
+    // fail-safe: under-reply rather than over-reply.) A forced
+    // reapproach skips the cap — the staff asked for this one reply.
+    if (!force) {
+      const { data: claimed, error: claimErr } = await db.rpc(
+        'claim_ai_reply_slot',
+        {
+          conversation_id: conversationId,
+          max_replies: config.autoReplyMaxPerConversation,
+        }
+      )
+      if (claimErr) {
+        // A real error here (vs. losing the cap race) is almost always a
+        // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
+        // service role, or the migration not applied. Log it loudly: a
+        // silent return makes "auto-reply never fires" undiagnosable.
+        console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+        return
       }
-    )
-    if (claimErr) {
-      // A real error here (vs. losing the cap race) is almost always a
-      // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
-      // service role, or the migration not applied. Log it loudly: a
-      // silent return makes "auto-reply never fires" undiagnosable.
-      console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
-      return
+      if (claimed !== true) return
     }
-    if (claimed !== true) return
 
     await engineSendText({
       accountId,
@@ -613,13 +697,162 @@ export async function runQueuedReply(row: AiReplyQueueRow): Promise<void> {
     })
   } catch (err) {
     console.error('[ai auto-reply] generation failed:', err)
+    if (isRetryableAiFailure(err)) retryError = errorText(err)
   } finally {
-    // Every exit path — send, handoff, gate, error — ends the row. A
-    // completed burst must never re-run.
-    const { error } = await db.from('ai_reply_queue').delete().eq('id', row.id)
-    if (error) {
-      console.error('[ai reply queue] row cleanup failed:', error)
+    const rescheduled = retryError
+      ? await scheduleAiReplyRetry(db, row, retryError)
+      : false
+    if (!rescheduled) {
+      // Sent, handed off, gated, permanent error, or retries exhausted.
+      // A completed burst must never re-run.
+      const { error } = await db.from('ai_reply_queue').delete().eq('id', row.id)
+      if (error) {
+        console.error('[ai reply queue] row cleanup failed:', error)
+      }
     }
+  }
+}
+
+/**
+ * Transient provider failures (timeout, 429, 5xx, network) are worth
+ * another try. A bad key or a bad base URL will fail the same way
+ * every time — don't keep the row.
+ */
+export function isRetryableAiFailure(err: unknown): boolean {
+  if (err instanceof AiError) return !PERMANENT_AI_ERROR_CODES.has(err.code)
+  // Unknown throw (undocumented provider glitch). Retry a few times;
+  // a programming error still stops at MAX_AI_REPLY_ATTEMPTS.
+  return err instanceof Error
+}
+
+function errorText(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err)
+  return message.slice(0, 500)
+}
+
+/**
+ * Put a failed processing row back to pending, later. Returns false
+ * when the caller should delete it (retries exhausted, a newer pending
+ * row already owns the conversation, or the update failed).
+ */
+async function scheduleAiReplyRetry(
+  db: ReturnType<typeof supabaseAdmin>,
+  row: AiReplyQueueRow,
+  message: string
+): Promise<boolean> {
+  const nextAttempt = (row.attempt_count ?? 0) + 1
+  if (nextAttempt >= MAX_AI_REPLY_ATTEMPTS) {
+    console.error(
+      `[ai auto-reply] giving up after ${nextAttempt} attempts on ${row.conversation_id}:`,
+      message
+    )
+    await notifyStaffInstability(db, row, 'gave_up')
+    return false
+  }
+
+  // A message that arrived mid-failure already has its own pending row.
+  // Re-pending this one would violate the one-pending-per-conversation
+  // index, and the newer row has the full burst in context anyway.
+  const { data: pending } = await db
+    .from('ai_reply_queue')
+    .select('id')
+    .eq('conversation_id', row.conversation_id)
+    .eq('status', 'pending')
+    .limit(1)
+  if (pending && pending.length > 0) {
+    console.warn(
+      '[ai auto-reply] dropping failed row; a newer pending row owns',
+      row.conversation_id
+    )
+    return false
+  }
+
+  const delay =
+    AI_REPLY_RETRY_BACKOFF_MS[
+      Math.min(nextAttempt - 1, AI_REPLY_RETRY_BACKOFF_MS.length - 1)
+    ]
+  const { error } = await db
+    .from('ai_reply_queue')
+    .update({
+      status: 'pending',
+      claimed_at: null,
+      attempt_count: nextAttempt,
+      last_error: message,
+      run_at: new Date(Date.now() + delay).toISOString(),
+    })
+    .eq('id', row.id)
+    .eq('status', 'processing')
+  if (error) {
+    console.error('[ai reply queue] retry schedule failed:', error)
+    return false
+  }
+  console.warn(
+    `[ai auto-reply] Grok failed; retry ${nextAttempt}/${MAX_AI_REPLY_ATTEMPTS - 1} in ${Math.round(delay / 1000)}s for ${row.conversation_id}`
+  )
+  // One WhatsApp on the first failure. Later retries stay quiet so the
+  // staff aren't pinged six times; the give-up path alerts again.
+  if (nextAttempt === 1) {
+    await notifyStaffInstability(db, row, 'retrying', delay)
+  }
+  return true
+}
+
+function formatRetryDelay(ms: number): string {
+  if (ms % 3_600_000 === 0) {
+    const hours = ms / 3_600_000
+    return hours === 1 ? '1 hora' : `${hours} horas`
+  }
+  const minutes = Math.round(ms / 60_000)
+  return minutes === 1 ? '1 minuto' : `${minutes} minutos`
+}
+
+/**
+ * Tell the configured internal numbers that the bot could not answer.
+ * Best-effort: a failed alert must not drop the retry or the cleanup.
+ */
+async function notifyStaffInstability(
+  db: ReturnType<typeof supabaseAdmin>,
+  row: AiReplyQueueRow,
+  kind: 'retrying' | 'gave_up',
+  delayMs = 0
+): Promise<void> {
+  try {
+    const config = await loadAiConfig(db, row.account_id)
+    const phones = config?.escalationNotifyPhones ?? []
+    if (phones.length === 0) return
+
+    const { data: contact } = await db
+      .from('contacts')
+      .select('name, phone')
+      .eq('id', row.contact_id)
+      .maybeSingle()
+    const who =
+      (contact?.name as string | null) ||
+      (contact?.phone as string | null) ||
+      'um paciente'
+
+    const text =
+      kind === 'gave_up'
+        ? `⚠️ *Atendimento automático desistiu*\nNão consegui responder *${who}* depois de ${MAX_AI_REPLY_ATTEMPTS} tentativas. A mensagem ficou sem resposta automática. Assuma no inbox.`
+        : `⚠️ *Instabilidade no atendimento automático*\nNão consegui responder *${who}* agora. Vou tentar de novo em ${formatRetryDelay(delayMs)}.\nSe for urgente, assuma a conversa no inbox.`
+
+    for (const digits of phones) {
+      try {
+        const resolved = await resolveConversationByPhone(db, row.account_id, `+${digits}`)
+        await addContactTags(db, row.account_id, row.config_owner_user_id, resolved.contactId, [
+          STAFF_TAG,
+        ]).catch(() => {})
+        await sendMessageToConversation(db, row.account_id, {
+          conversationId: resolved.conversationId,
+          messageType: 'text',
+          contentText: text,
+        })
+      } catch (err) {
+        console.warn(`[ai auto-reply] instability alert failed for ${digits}:`, err)
+      }
+    }
+  } catch (err) {
+    console.warn('[ai auto-reply] instability alert failed:', err)
   }
 }
 
@@ -812,6 +1045,42 @@ async function findPatientByContact(
   return {
     name: (byPhone[0].nome_completo as string | null) ?? null,
     pacienteId: byPhone[0].paciente_id as number,
+  }
+}
+
+/**
+ * Ping the doctor about a clinical mention without pausing the bot.
+ * Best-effort: a failed send must not drop the patient-facing reply.
+ */
+async function notifyDoctor(input: {
+  db: ReturnType<typeof supabaseAdmin>
+  accountId: string
+  configOwnerUserId: string
+  doctorPhone: string | null
+  contactName: string | null
+  summary: string
+}): Promise<void> {
+  const { db, accountId, configOwnerUserId, doctorPhone, contactName, summary } = input
+  if (!doctorPhone) {
+    console.warn('[ai auto-reply] clinical alert with no medico: number configured')
+    return
+  }
+  const who = contactName ?? 'contato'
+  const short = summary.replace(/\s+/g, ' ').slice(0, 160)
+  try {
+    const resolved = await resolveConversationByPhone(db, accountId, `+${doctorPhone}`)
+    await addContactTags(db, accountId, configOwnerUserId, resolved.contactId, [
+      STAFF_TAG,
+    ]).catch(() => {})
+    await sendMessageToConversation(db, accountId, {
+      conversationId: resolved.conversationId,
+      messageType: 'text',
+      contentText:
+        `⚠️ *Alerta clínico* — ${who}\n${short}\n\n` +
+        'A recepção virtual avisou que não orienta esse caso e segue disponível para outros assuntos. Assuma o ponto clínico no inbox.',
+    })
+  } catch (err) {
+    console.warn(`[ai auto-reply] doctor alert failed for ${doctorPhone}:`, err)
   }
 }
 

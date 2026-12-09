@@ -81,7 +81,13 @@ export async function loadAiConfig(
     systemPrompt: row.system_prompt,
     systemPromptReturning: row.system_prompt_paciente_antigo,
     handoffCourtesyMessage: row.handoff_courtesy_message,
-    escalationNotifyPhones: parseNotifyPhones(row.escalation_notify_phones),
+    ...(() => {
+      const escalation = parseEscalationPhones(row.escalation_notify_phones)
+      return {
+        escalationNotifyPhones: escalation.phones,
+        doctorNotifyPhone: escalation.doctorPhone,
+      }
+    })(),
     isActive: row.is_active,
     autoReplyEnabled: row.auto_reply_enabled,
     autoReplyMaxPerConversation: row.auto_reply_max_per_conversation,
@@ -97,11 +103,31 @@ export async function loadAiConfig(
  * fewer (or no) numbers.
  */
 export function parseNotifyPhones(raw: string | null | undefined): string[] {
-  if (!raw) return []
-  return raw
-    .split(',')
-    .map((p) => p.replace(/\D/g, ''))
-    .filter((p) => p.length >= 10 && p.length <= 15)
+  return parseEscalationPhones(raw).phones
+}
+
+/**
+ * Split the escalation field. A segment prefixed with `medico:` (or
+ * `médico:`) is the clinical-alert number — still included in the
+ * general handoff list, and also used for a side-effect ping that does
+ * not pause the bot. Plain numbers are handoff-only.
+ */
+export function parseEscalationPhones(raw: string | null | undefined): {
+  phones: string[]
+  doctorPhone: string | null
+} {
+  if (!raw) return { phones: [], doctorPhone: null }
+  const phones: string[] = []
+  let doctorPhone: string | null = null
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    const marked = /^(?:medico|médico)\s*[:=]\s*(.+)$/i.exec(trimmed)
+    const digits = (marked ? marked[1] : trimmed).replace(/\D/g, '')
+    if (digits.length < 10 || digits.length > 15) continue
+    if (!phones.includes(digits)) phones.push(digits)
+    if (marked) doctorPhone = digits
+  }
+  return { phones, doctorPhone }
 }
 
 /**

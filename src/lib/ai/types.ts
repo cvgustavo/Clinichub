@@ -36,6 +36,9 @@ export interface AiConfig {
   /** Internal numbers (digits, comma-separated in storage) notified on
    *  escalation via their own WhatsApp. */
   escalationNotifyPhones: string[]
+  /** Number that receives a clinical alert (side effect / health problem)
+   *  without pausing the bot. Null = no dedicated doctor ping. */
+  doctorNotifyPhone: string | null
   /** Optional OpenAI-compatible key for embeddings. When set, the
    *  knowledge base is embedded and semantic retrieval turns on; when
    *  null, retrieval falls back to lexical full-text search. */
@@ -71,6 +74,8 @@ export interface GenerateResult {
   text: string
   /** True when the model asked to hand off to a human (auto-reply mode). */
   handoff: boolean
+  /** True when the model asked to alert the doctor without pausing. */
+  alertDoctor: boolean
   /** Provider token usage for this call, or null when unavailable. */
   usage: AiUsage | null
 }

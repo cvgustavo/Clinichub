@@ -23,6 +23,13 @@ export const AI_PROVIDER_DEFAULT_MODEL: Record<AiProvider, string> = {
  */
 export const HANDOFF_SENTINEL = '[[HANDOFF]]'
 
+/**
+ * Appended by the model when a clinical issue (side effect / health
+ * problem) must alert the doctor WITHOUT pausing the bot. Stripped
+ * before the patient sees the reply. Not a handoff.
+ */
+export const DOCTOR_ALERT_SENTINEL = '[[ALERTA_MEDICO]]'
+
 /** Cap on generated reply length — keeps WhatsApp replies short and
  *  bounds token spend on the caller's own key. */
 export const MAX_OUTPUT_TOKENS = 1024
@@ -85,6 +92,7 @@ export function buildSystemPrompt(args: {
   if (mode === 'auto_reply') {
     parts.push(
       `You are replying automatically with no human in the loop. If you cannot confidently and safely help — the customer explicitly asks for a human, is upset or complaining, or the request needs information you do not have — reply with exactly ${HANDOFF_SENTINEL} and nothing else. A human agent will then take over. Prefer handing off over guessing. Exception: if the business context lists available appointment times, do not hand off only because the customer wants to book. Offer at least two of those times and collect the missing details (name, birth date, particular or insurance).`,
+      `Exception — side effect, adverse reaction, or a health problem: do NOT hand off on the first mention and do NOT go silent. Tell the customer, in their language, that you cannot give clinical guidance, that you are alerting the doctor, and ask if you can help with something else (scheduling, hours, prices, location). End that reply with ${DOCTOR_ALERT_SENTINEL} after the customer-facing text. The marker is removed before sending; never explain it. Use ${HANDOFF_SENTINEL} for this topic only if they insist on medical advice, describe an emergency, or say they need a human and nothing else.`,
     )
   }
 

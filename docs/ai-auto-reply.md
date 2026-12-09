@@ -30,6 +30,10 @@ uma **fila com debounce** (`ai_reply_queue`):
    que o fast-path não processou (processo morreu na janela, claim
    perdido, janela de retry fechou) e requeueia linhas travadas em
    `processing` há mais de 2 min. **Requer crontab na VM** (ver abaixo).
+   Se o Grok falhar (timeout, 429, 5xx, rede), a linha volta para a fila
+   e o pinger tenta de novo: 1 min, 5 min, 20 min, 1 h e 3 h. Na sexta
+   falha desiste. Na primeira falha e ao desistir, avisa os números
+   internos de escalação no WhatsApp. Chave inválida não entra nesse ciclo.
 
 ## Configuração (env)
 
@@ -86,7 +90,9 @@ O assistente aceita qualquer provedor OpenAI-compatible. Para usar Grok:
   bot. Mensagens deles viram comandos determinísticos (sem LLM):
   `!comandos`, `!relatorio_atendimento` (últimas 12 h),
   `!agenda_da_semana` (Feegow, hoje → +7 dias) e
-  `!retirar_ban <numero>` (reativa o bot para um cliente).
+  `!ban <numero>` (tira o cliente do atendimento do IA) e
+  `!retirar_ban <numero>` (devolve o cliente ao atendimento; espera a próxima mensagem) e
+  `!reabordar <numero>` (manda a última mensagem do cliente ao Grok agora).
 - **Modo de teste:** `!teste_paciente_novo` e `!teste_paciente_antigo`
   fazem o bot atender o staff como um paciente (o modelo não sabe que é
   staff; o teste "antigo" simula uma data de consulta). `!finalizar_teste`
