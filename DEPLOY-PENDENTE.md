@@ -1,9 +1,11 @@
 # ⚠️ DEPLOY PENDENTE — Fase 0 (perfis de acesso) + Integração Feegow + Fase AI (Grok + debounce)
 
-> **Atualização 07/12/2026 (VM):** código `206bca4` publicado em `crm.biomednutrologia.com.br`
-> (PM2 `wacrm`, sem Docker). Crons das 5 rotas instalados e testados (200 com segredo, 401 sem).
-> **Ainda falta:** `FEEGOW_TOKEN` no `.env.local` da VM (não está nesta máquina nem na VM — copiar do
-> Mac e `pm2 restart wacrm`) e os smoke tests de UI/WhatsApp (seções 4, 5 e 6). Não apagar este arquivo.
+> **Atualização 09/12/2026:** migration **066** já aplicada no Supabase.
+> Código novo no GitHub: `04d2680` (retry do Grok, aviso de instabilidade, `!ban`, `!reabordar`).
+> **Ainda falta na VM:** `git pull` + `npm run build` + `pm2 restart wacrm`, e conferir o cron
+> de `/api/ai-reply/cron` (sem ele o retry de 1 min / 5 min / 20 min / 1 h / 3 h não roda).
+> **Também falta:** `FEEGOW_TOKEN` no `.env.local` da VM e os smoke tests (seções 4, 5 e 6).
+> Não apagar este arquivo.
 >
 > **Este arquivo existe para lembrar o deploy PENDENTE (3 frentes: Fase 0 RBAC + Integração Feegow + Fase AI).**
 > Ele é referenciado no `AGENTS.md`, então toda sessão do OpenCode o vê.
@@ -18,9 +20,8 @@
 ## 🚨 ORDEM CRÍTICA
 
 **Todas as migrations já foram aplicadas em produção** (`kjnpcrgfvwqyfpxmxioi`):
-061 (staff roles), 062 (feegow), **063 (ai_reply_queue), 064 (ai_router_escalation) e
-065 (feegow_reminders)** — `supabase db push` concluído em 07/12/2026. Nada mais a aplicar
-no banco; se algo subir fora de ordem daqui em diante, é só código.
+061–065 em 07/12/2026 e **066 (retry da fila de IA) em 09/12/2026**. Nada mais a aplicar
+no banco. O próximo passo é só código na VM (`git pull` do `04d2680`) e o cron.
 
 **`FEEGOW_TOKEN` no `.env.local` da VM antes (ou junto) do rebuild** — sem ele, toda rota
 `/api/v1/feegow` responde `503 unavailable` e o alerta de token não tem o que mostrar.
@@ -48,12 +49,7 @@ reiniciar o app.
 - [x] Migrations **061 + 062** aplicadas (Fase 0 + Feegow)
 - [x] Backfill `staff_role = 'practitioner'` para o dono conferido
 - [x] Migrations **063 + 064 + 065** aplicadas em 07/12/2026 (`supabase db push` concluído)
-- [ ] Migration **066** (retry da fila de IA) — aplicar **antes** do próximo rebuild:
-  ```bash
-  supabase db push --remote --dry-run
-  supabase db push --remote
-  ```
-  Sem a 066, o retry do Grok quebra o select da fila (`attempt_count` não existe).
+- [x] Migration **066** aplicada em 09/12/2026 (`attempt_count` e `last_error` em `ai_reply_queue`)
 - [ ] (Opcional, 1 min) Conferir no SQL Editor:
   ```sql
   select to_regclass('public.ai_reply_queue');
@@ -66,7 +62,15 @@ reiniciar o app.
 ### 2. VM DigitalOcean (rebuild — Fase 0 + Feegow)
 
 - [x] SSH → `/home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br` (usuário `biomednutrologia-crm`, PM2, sem Docker)
-- [x] `git pull` — já estava em `206bca4` (`origin/main`)
+- [x] `git pull` de 07/12 — ficou em `206bca4`
+- [ ] **`git pull` de 09/12 — falta.** A VM ainda não tem `04d2680`. O `git pull` direto falhou com
+  `dubious ownership`. Rodar como o usuário do site:
+  ```bash
+  sudo -u biomednutrologia-crm -H git config --global --add safe.directory /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br
+  sudo -u biomednutrologia-crm -H git -C /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br pull
+  sudo -u biomednutrologia-crm -H bash -lc 'cd /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br && npm run build && pm2 restart wacrm'
+  ```
+  Conferir: `git rev-parse --short HEAD` → `04d2680`
 - [ ] Env na VM — conferir que TODOS existem no `.env.local` da VM:
   ```bash
   grep -E "NEXT_PUBLIC_APP_LOCALE|FEEGOW_TOKEN|AUTOMATION_CRON_SECRET" .env.local
@@ -122,7 +126,15 @@ reiniciar o app.
 
 - [x] **Migrations 063 + 064 + 065 aplicadas** em produção (07/12/2026 — `supabase db push`
   concluído; verificação opcional na seção 1)
-- [x] **Código na VM:** `206bca4` no ar desde 07/12/2026 (`pm2 restart wacrm`)
+- [x] **Código na VM (07/12):** `206bca4` no ar
+- [ ] **Código na VM (09/12):** pull + build + `pm2 restart wacrm` do `04d2680` (comandos na seção 2).
+  Sem isso não existem `!ban`, `!reabordar`, retry do Grok nem aviso de instabilidade.
+- [ ] **Cron do retry:** a linha de `/api/ai-reply/cron` já foi instalada em 07/12, mas só passa a
+  reenviar o Grok depois do restart com o código novo. Depois do `pm2 restart`, testar de novo:
+  ```bash
+  curl -i -H "x-cron-secret: SEU_SEGREDO" https://crm.biomednutrologia.com.br/api/ai-reply/cron
+  ```
+  Esperado: `200` com `processed` e `requeued`. 401/503 = segredo errado ou ausente.
 - [x] **Env na VM:** `AI_REPLY_DEBOUNCE_MS=3000`
 - [x] **Crontab:** +3 linhas instaladas (mesmo segredo). Testes locais em 07/12/2026: `/api/ai-reply/cron` → `{"processed":0,"requeued":0}`; `/api/feegow-reminders/cron` → `{"confirmed_sent":0,"nps_sent":0}`; `/api/ai-analyst/cron` → `{"reports_sent":0}`. Sem segredo, `/api/ai-reply/cron` público responde 401.
   ```
@@ -139,7 +151,8 @@ reiniciar o app.
   - **Contexto do negócio:** recepcionista (identidade, tom, guardrails — estrutura do `02-estrutura-agente.md`)
   - **Prompt do paciente antigo:** persona de remarcações/medicações/acompanhamento (estrutura do `03-prompt-recepcionista-paciente-antigo.md`)
   - **Mensagem de cortesia ao escalar:** ex.: "Vou encaminhar seu atendimento para nossa equipe, que vai te responder por aqui."
-  - **Números internos de escalação:** `85997314567, 85999522563`
+  - **Números internos de escalação:** `85997314567, medico:85999522563`
+    (o prefixo `medico:` marca quem recebe o alerta clínico sem pausar o bot)
   - Knowledge base: horários, valores (validados), preparo, aplicações (merge dos arquivos 04/05 do Grok)
 - [ ] **Console do staff (tags na UI):**
   - Georgia (`85997314567`) e Dr. Gustavo (`85999522563`) mandam uma mensagem para o número da clínica → localizar os contatos na aba Contatos e aplicar a tag **`staff`** em cada um (o bot só responde comandos para contatos com essa tag; contato sem a tag seria respondido pelo IA)
@@ -149,7 +162,10 @@ reiniciar o app.
 - [ ] **Smoke test — rota paciente antigo:** número que existe no Feegow (cache `feegow_patients`) → resposta no tom de paciente antigo + tag `paciente_antigo` no contato
 - [ ] **Smoke test — modo de teste do staff:** `!teste_paciente_novo` → staff conversa como paciente novo; `!teste_paciente_antigo` → como paciente antigo; `!finalizar_teste` → volta ao console e apaga a transcrição
 - [ ] **Smoke test — escalonamento:** provocar handoff (ex.: "quero falar com uma pessoa") → paciente recebe a cortesia, contato ganha tag `escalado_humano`, Georgia/Gustavo recebem a notificação no WhatsApp
-- [ ] **Smoke test — `!retirar_ban <numero>`:** após o escalonamento, staff manda o comando → bot volta a responder o cliente
+- [ ] **Smoke test — `!retirar_ban <numero>`:** após o escalonamento, staff manda o comando → bot volta a responder o cliente na próxima mensagem (não chama o Grok na hora)
+- [ ] **Smoke test — `!ban <numero>`:** staff tira o cliente do atendimento do IA; a próxima mensagem dele não recebe resposta automática
+- [ ] **Smoke test — `!reabordar 558585104750`:** reenvia a última mensagem do João Breno ao Grok agora (conversa que ficou sem resposta em 08/12)
+- [ ] **Smoke test — retry:** se o Grok falhar, Georgia recebe aviso de instabilidade no WhatsApp e a fila tenta de novo (1 min, 5 min, 20 min, 1 h, 3 h). Sem o cron, essas esperas não disparam.
 - [ ] **Smoke test — `!relatorio_atendimento` e `!agenda_da_semana`** (o 2º precisa do `FEEGOW_TOKEN` válido na VM)
 - [ ] **Smoke test — crons Fase 4:** rodar manualmente `/api/feegow-reminders/cron` com consultas marcadas para amanhã (confirmação sai, `reminder_sent_at` preenchido, sem duplicar ao rodar de novo) e `/api/ai-analyst/cron` (relatório do Grok chega nos números internos)
 - [ ] **Smoke test — `conversation.closed`:** registrar um webhook de teste com o evento e fechar uma conversa (step `close_conversation` em uma automação) → payload chega
