@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { brPhoneVariants } from '@/lib/feegow/phone'
 import { matchSlotChoice, paymentMethodFromText } from './reserve-slot'
 
 const presencial = {
@@ -28,6 +29,39 @@ describe('matchSlotChoice', () => {
 
   it('does not guess when the message does not choose a slot', () => {
     expect(matchSlotChoice('qual o valor?', presencial, online)).toBeNull()
+  })
+
+  it('does not treat a greeting as an afternoon choice', () => {
+    expect(matchSlotChoice('Boa tarde', presencial, online)).toBeNull()
+  })
+
+  it('reads a typo like 12ah as 12:00', () => {
+    expect(
+      matchSlotChoice(
+        '12ah',
+        { morning: presencial.morning, afternoon: { data: '2026-12-14', horario: '12:00', localId: 6 } },
+        online,
+      ),
+    ).toMatchObject({ horario: '12:00' })
+  })
+
+  it('accepts a requested hour that was not one of the two offered slots', () => {
+    expect(
+      matchSlotChoice('Tem 14h?', presencial, online, {
+        presencial: [
+          presencial.morning,
+          presencial.afternoon,
+          { data: '2026-12-14', horario: '14:00', localId: 6 },
+        ],
+        online: [],
+      }),
+    ).toMatchObject({ horario: '14:00', kind: 'presencial' })
+  })
+})
+
+describe('brPhoneVariants', () => {
+  it('links a WhatsApp number without the ninth digit to the Feegow mobile', () => {
+    expect(brPhoneVariants('558599634538')).toContain('85999634538')
   })
 })
 

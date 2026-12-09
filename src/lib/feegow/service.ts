@@ -22,6 +22,7 @@ import {
   fromFeegowDate,
   toFeegowDate,
 } from './client';
+import { brPhoneVariants } from './phone';
 import type { FeegowAppointment, FeegowSlotRow } from './types';
 
 /** Catálogos servidos por /api/v1/feegow/catalog/[kind]. */
@@ -214,16 +215,37 @@ export async function ensurePatient(
   const phone = input.phone ? digitsOnly(input.phone) : undefined;
   const cpf = input.cpf ? digitsOnly(input.cpf) : undefined;
 
-  // 1. Cache local — por phone e/ou CPF.
-  if (phone || cpf) {
-    let query = db
+  // 1. CPF primeiro. O telefone do WhatsApp (sem o nono dígito) não pode
+  //    ganhar de uma ficha que já tem o documento.
+  if (cpf) {
+    const { data: byCpf } = await db
       .from('feegow_patients')
-      .select('paciente_id, nome_completo')
-      .eq('account_id', accountId);
-    if (phone) query = query.eq('phone', phone);
-    else if (cpf) query = query.eq('cpf', cpf);
-    const { data: cached } = await query.maybeSingle();
+      .select('paciente_id, nome_completo, cpf, data_nascimento')
+      .eq('account_id', accountId)
+      .eq('cpf', cpf)
+      .limit(1);
+    const cachedCpf = byCpf?.[0];
+    if (cachedCpf) {
+      await linkPatientToContact(db, accountId, cachedCpf.paciente_id as number, input.contactId);
+      return {
+        paciente_id: cachedCpf.paciente_id as number,
+        created: false,
+        nome: (cachedCpf.nome_completo as string) || undefined,
+      };
+    }
+  }
+
+  // 2. Cache local por telefone, aceitando 55 e o nono dígito.
+  if (phone) {
+    const { data: byPhone } = await db
+      .from('feegow_patients')
+      .select('paciente_id, nome_completo, cpf, data_nascimento')
+      .eq('account_id', accountId)
+      .in('phone', brPhoneVariants(phone))
+      .limit(8);
+    const cached = pickBestPatient(byPhone ?? []);
     if (cached) {
+      await linkPatientToContact(db, accountId, cached.paciente_id as number, input.contactId);
       return {
         paciente_id: cached.paciente_id as number,
         created: false,
@@ -232,7 +254,7 @@ export async function ensurePatient(
     }
   }
 
-  // 2. Busca na Feegow por CPF (dedupe antes de criar).
+  // 3. Busca na Feegow por CPF (dedupe antes de criar).
   if (cpf) {
     try {
       const found = await withTokenHealth(db, accountId, () =>
@@ -248,8 +270,13 @@ export async function ensurePatient(
             nascimentoIso = undefined;
           }
         }
+        const feegowPhone = digitsOnly(
+          found.celulares?.find((value) => value && digitsOnly(value).length >= 10) ??
+            found.telefones?.find((value) => value && digitsOnly(value).length >= 10) ??
+            ''
+        );
         await upsertPatientCache(db, accountId, {
-          phone,
+          phone: feegowPhone || undefined,
           contactId: input.contactId,
           paciente_id: found.id,
           nome_completo: found.nome,
@@ -259,6 +286,7 @@ export async function ensurePatient(
           email: input.email ?? found.email?.find(Boolean) ?? undefined,
           raw_data: found,
         });
+        await linkPatientToContact(db, accountId, found.id, input.contactId);
         return {
           paciente_id: found.id,
           created: false,
@@ -271,7 +299,7 @@ export async function ensurePatient(
     }
   }
 
-  // 3. Cria (exige nome).
+  // 4. Cria (exige nome).
   if (!input.nome) {
     throw new FeegowPatientNotFoundError();
   }
@@ -305,6 +333,42 @@ export async function ensurePatient(
   return { paciente_id: created.paciente_id, created: true, nome };
 }
 
+function pickBestPatient<T extends { cpf?: string | null; nome_completo?: string | null; data_nascimento?: string | null }>(
+  rows: T[]
+): T | undefined {
+  return [...rows].sort((a, b) => patientChartScore(b) - patientChartScore(a))[0];
+}
+
+function patientChartScore(row: {
+  cpf?: string | null;
+  nome_completo?: string | null;
+  data_nascimento?: string | null;
+}): number {
+  const words = (row.nome_completo ?? '').trim().split(/\s+/).filter(Boolean).length;
+  return (row.cpf ? 4 : 0) + (row.data_nascimento ? 2 : 0) + (words >= 3 ? 1 : 0);
+}
+
+/** A ficha completa fica ligada ao WhatsApp; a duplicata incompleta solta. */
+async function linkPatientToContact(
+  db: SupabaseClient,
+  accountId: string,
+  pacienteId: number,
+  contactId?: string
+): Promise<void> {
+  if (!contactId) return;
+  await db
+    .from('feegow_patients')
+    .update({ contact_id: null })
+    .eq('account_id', accountId)
+    .eq('contact_id', contactId)
+    .neq('paciente_id', pacienteId);
+  await db
+    .from('feegow_patients')
+    .update({ contact_id: contactId })
+    .eq('account_id', accountId)
+    .eq('paciente_id', pacienteId);
+}
+
 async function upsertPatientCache(
   db: SupabaseClient,
   accountId: string,
@@ -323,9 +387,9 @@ async function upsertPatientCache(
   const { error } = await db.from('feegow_patients').upsert(
     {
       account_id: accountId,
-      contact_id: row.contactId ?? null,
-      phone: row.phone ?? null,
-      cpf: row.cpf ?? null,
+      ...(row.contactId ? { contact_id: row.contactId } : {}),
+      ...(row.phone ? { phone: row.phone } : {}),
+      ...(row.cpf ? { cpf: row.cpf } : {}),
       paciente_id: row.paciente_id,
       nome_completo: row.nome_completo ?? null,
       data_nascimento: row.data_nascimento ?? null,

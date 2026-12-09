@@ -31,7 +31,8 @@ import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
 import { buildSystemPrompt, aiReplyDebounceMs } from './defaults'
 import { agendaContextBlock, withAgenda } from './agenda-context'
-import { reserveIfChosen } from './reserve-slot'
+import { reserveIfChosen, type ReserveOutcome } from './reserve-slot'
+import { brPhoneVariants } from '@/lib/feegow/phone'
 import { buildAttendantBriefing, buildHandoffSummary } from './handoff'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
@@ -202,7 +203,19 @@ export async function enqueueAiReply(args: EnqueueAiReplyArgs): Promise<void> {
     if (conv.ai_autoreply_disabled) return // handed off / turned off here
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      await handoffUnanswered({
+        db,
+        accountId,
+        contactId,
+        conversationId,
+        configOwnerUserId,
+        config,
+        alert: 'O bot atingiu o limite de respostas e o paciente escreveu de novo sem receber resposta.',
+        patientText: 'Já chamei nossa equipe para continuar seu atendimento por aqui.',
+      })
+      return
+    }
 
     // Typing indicator up front — it has to hide the debounce window,
     // not just the model call. Strictly best-effort: Meta clears the
@@ -441,6 +454,7 @@ export async function runQueuedReply(
   } = row
 
   let retryError: string | null = null
+  let failureHandoff: ((reason: string) => Promise<void>) | null = null
 
   try {
     const config = await loadAiConfig(db, accountId)
@@ -459,7 +473,19 @@ export async function runQueuedReply(
     if (!force && conv.ai_autoreply_disabled) return // handed off / turned off here
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound).
-    if (!force && conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    if (!force && conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      await handoffUnanswered({
+        db,
+        accountId,
+        contactId,
+        conversationId,
+        configOwnerUserId,
+        config,
+        alert: 'O bot atingiu o limite de respostas e o paciente escreveu de novo sem receber resposta.',
+        patientText: 'Já chamei nossa equipe para continuar seu atendimento por aqui.',
+      })
+      return
+    }
 
     // Same stand-down as enqueue: message-level automations may have
     // been activated while the row waited.
@@ -546,21 +572,62 @@ export async function runQueuedReply(
 
     const transcript = messages.map((m) => m.content).join('\n')
     const reservation = route.testMode
-      ? ''
-      : await reserveIfChosen({
-          db,
-          accountId,
-          contactId,
-          latestUserText: messages[messages.length - 1]?.content ?? '',
-          transcript,
-        })
+      ? emptyReservation()
+      : normalizeReservation(
+          await reserveIfChosen({
+            db,
+            accountId,
+            contactId,
+            latestUserText: messages[messages.length - 1]?.content ?? '',
+            transcript,
+          }),
+        )
+    if (reservation.escalate) {
+      await pauseAndEscalate({
+        db,
+        accountId,
+        contactId,
+        conversationId,
+        configOwnerUserId,
+        config,
+        contactName: route.contactName,
+        summary: buildHandoffSummary({
+          messages,
+          replyCount: conv.ai_reply_count ?? 0,
+        }),
+        messages,
+        alert: reservation.reason,
+        patientText: reservation.patientText,
+      })
+      return
+    }
     const systemPrompt = buildSystemPrompt({
-      userPrompt: [withAgenda(userPrompt, await agendaContextBlock(transcript)), reservation]
+      userPrompt: [withAgenda(userPrompt, await agendaContextBlock(transcript)), reservation.note]
         .filter(Boolean)
         .join('\n\n'),
       mode: 'auto_reply',
       knowledge,
     })
+
+    failureHandoff = async (reason: string) => {
+      await pauseAndEscalate({
+        db,
+        accountId,
+        contactId,
+        conversationId,
+        configOwnerUserId,
+        config,
+        contactName: route.contactName,
+        summary: buildHandoffSummary({
+          messages,
+          replyCount: conv.ai_reply_count ?? 0,
+        }),
+        messages,
+        alert: `O bot falhou e o paciente ficou sem resposta: ${reason}`,
+        patientText:
+          'Tive uma instabilidade e não consegui responder agora. Já chamei nossa equipe para te responder por aqui.',
+      })
+    }
 
     const { text, handoff, alertDoctor, usage } = await generateReply({
       config,
@@ -624,27 +691,7 @@ export async function runQueuedReply(
       // and (c) leave a short internal note so whoever picks it up has
       // context. Assigning fires the `on_conversation_assigned` trigger,
       // which notifies the agent.
-      const summary = buildHandoffSummary({
-        messages,
-        replyCount: conv.ai_reply_count ?? 0,
-      })
-      await db
-        .from('conversations')
-        .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
-        .eq('id', conversationId)
-      // Only set the assignee when a target is configured AND the thread
-      // isn't already owned — never stomp an existing human assignment.
-      if (config.handoffAgentId) {
-        await db
-          .from('conversations')
-          .update({ assigned_agent_id: config.handoffAgentId })
-          .eq('id', conversationId)
-          .is('assigned_agent_id', null)
-      }
-
-      // Fase 5 — escalation mechanics. All best-effort: a failure here
-      // must never break the handoff above.
-      await escalateToHumans({
+      await pauseAndEscalate({
         db,
         accountId,
         contactId,
@@ -652,7 +699,10 @@ export async function runQueuedReply(
         configOwnerUserId,
         config,
         contactName: route.contactName,
-        summary,
+        summary: buildHandoffSummary({
+          messages,
+          replyCount: conv.ai_reply_count ?? 0,
+        }),
         messages,
       })
       return
@@ -684,7 +734,19 @@ export async function runQueuedReply(
         console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
         return
       }
-      if (claimed !== true) return
+      if (claimed !== true) {
+        await handoffUnanswered({
+          db,
+          accountId,
+          contactId,
+          conversationId,
+          configOwnerUserId,
+          config,
+          alert: 'O bot atingiu o limite de respostas e esta mensagem ficou sem resposta automática.',
+          patientText: 'Já chamei nossa equipe para continuar seu atendimento por aqui.',
+        })
+        return
+      }
     }
 
     await engineSendText({
@@ -697,7 +759,16 @@ export async function runQueuedReply(
     })
   } catch (err) {
     console.error('[ai auto-reply] generation failed:', err)
-    if (isRetryableAiFailure(err)) retryError = errorText(err)
+    if (failureHandoff) {
+      try {
+        await failureHandoff(errorText(err))
+      } catch (handoffErr) {
+        console.error('[ai auto-reply] failure handoff failed:', handoffErr)
+        if (isRetryableAiFailure(err)) retryError = errorText(err)
+      }
+    } else if (isRetryableAiFailure(err)) {
+      retryError = errorText(err)
+    }
   } finally {
     const rescheduled = retryError
       ? await scheduleAiReplyRetry(db, row, retryError)
@@ -1034,7 +1105,7 @@ async function findPatientByContact(
   }
 
   if (!phoneDigits) return null
-  const variants = [...new Set([phoneDigits, phoneDigits.replace(/^55/, ''), `55${phoneDigits}`])]
+  const variants = brPhoneVariants(phoneDigits)
   const { data: byPhone } = await db
     .from('feegow_patients')
     .select('paciente_id, nome_completo')
@@ -1098,6 +1169,65 @@ interface EscalateInput {
   contactName: string | null
   summary: string
   messages: import('./types').ChatMessage[]
+  alert?: string
+  patientText?: string
+}
+
+async function pauseAndEscalate(input: EscalateInput): Promise<void> {
+  await input.db
+    .from('conversations')
+    .update({
+      ai_autoreply_disabled: true,
+      ai_handoff_summary: input.summary,
+    })
+    .eq('id', input.conversationId)
+  if (input.config.handoffAgentId) {
+    await input.db
+      .from('conversations')
+      .update({ assigned_agent_id: input.config.handoffAgentId })
+      .eq('id', input.conversationId)
+      .is('assigned_agent_id', null)
+  }
+  await escalateToHumans(input)
+}
+
+async function handoffUnanswered(input: {
+  db: ReturnType<typeof supabaseAdmin>
+  accountId: string
+  contactId: string
+  conversationId: string
+  configOwnerUserId: string
+  config: import('./types').AiConfig
+  alert: string
+  patientText: string
+}): Promise<void> {
+  const raw = await buildConversationContext(input.db, input.conversationId)
+  const messages = raw.filter(
+    (m) => !(m.role === 'user' && m.content.trim().startsWith('!')),
+  )
+  const { data: contact } = await input.db
+    .from('contacts')
+    .select('name')
+    .eq('id', input.contactId)
+    .maybeSingle()
+  await pauseAndEscalate({
+    ...input,
+    contactName: (contact?.name as string | null) ?? null,
+    summary: buildHandoffSummary({
+      messages,
+      replyCount: input.config.autoReplyMaxPerConversation,
+    }),
+    messages,
+  })
+}
+
+function emptyReservation(): ReserveOutcome {
+  return { note: '', escalate: false, reason: '', patientText: '' }
+}
+
+function normalizeReservation(value: ReserveOutcome | string): ReserveOutcome {
+  if (typeof value === 'string') return { ...emptyReservation(), note: value }
+  return value
 }
 
 /**
@@ -1127,15 +1257,17 @@ async function escalateToHumans(input: EscalateInput): Promise<void> {
     console.warn('[ai auto-reply] escalation tag failed:', err)
   }
 
-  // 2. Reassure the patient before the bot goes quiet.
-  if (config.handoffCourtesyMessage?.trim()) {
+  // 2. Reassure the patient before the bot goes quiet. An error path
+  //    passes its own text so the patient is never left in silence.
+  const patientText = input.patientText?.trim() || config.handoffCourtesyMessage?.trim()
+  if (patientText) {
     try {
       await engineSendText({
         accountId,
         userId: configOwnerUserId,
         conversationId,
         contactId,
-        text: config.handoffCourtesyMessage.trim(),
+        text: patientText,
         aiGenerated: false,
       })
     } catch (err) {
@@ -1150,6 +1282,7 @@ async function escalateToHumans(input: EscalateInput): Promise<void> {
   const briefing = buildAttendantBriefing({
     messages: input.messages,
     contactName,
+    alert: input.alert,
   })
   for (const digits of config.escalationNotifyPhones) {
     try {

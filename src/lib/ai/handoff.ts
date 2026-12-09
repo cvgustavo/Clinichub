@@ -46,6 +46,7 @@ const BRIEFING_MAX = 1400
 export function buildAttendantBriefing(args: {
   messages: ChatMessage[]
   contactName: string | null
+  alert?: string
 }): string {
   const who = args.contactName?.trim() || 'paciente'
   const recent = args.messages
@@ -54,12 +55,13 @@ export function buildAttendantBriefing(args: {
     .map((m) => `${m.role === 'user' ? 'Paciente' : 'Recepção'}: ${m.content.trim()}`)
     .join('\n')
   const body = recent.length <= BRIEFING_MAX ? recent : `${recent.slice(0, BRIEFING_MAX - 1).trimEnd()}…`
-  return [
-    `💳 *Pagamento pendente* — ${who}`,
-    'Envie o link de pagamento e confirme a vaga. O bot já coletou os dados.',
-    '',
-    body || 'Sem histórico recente.',
-  ].join('\n')
+  const head = args.alert
+    ? [`⚠️ *Precisa de um humano* — ${who}`, args.alert]
+    : [
+        `💳 *Pagamento pendente* — ${who}`,
+        'Envie o link de pagamento e confirme a vaga. O bot já coletou os dados.',
+      ]
+  return [...head, '', body || 'Sem histórico recente.'].join('\n')
 }
 
 function truncate(text: string, max: number): string {

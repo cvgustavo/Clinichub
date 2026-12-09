@@ -1,9 +1,13 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+
+const messages = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "messages/en.json");
 
 export default defineConfig({
   resolve: {
     tsconfigPaths: true,
-    alias: { "@app-messages": new URL("./messages/en.json", import.meta.url).pathname },
+    alias: { "@app-messages": messages },
   },
   test: {
     environment: "node",

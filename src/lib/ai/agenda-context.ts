@@ -225,7 +225,7 @@ async function loadKind(
   return normalizeSchedule(unwrapSchedule(raw) as FeegowRawSchedule)
 }
 
-export async function loadBookingOffers(now = new Date()) {
+export async function loadBookingCatalog(now = new Date()) {
   const [presencial, online] = await Promise.all([
     loadKind('P', { procedimento_id: CONSULTA_PRESENCIAL_ID }),
     loadKind('P', { procedimento_id: CONSULTA_ONLINE_ID }),
@@ -233,7 +233,14 @@ export async function loadBookingOffers(now = new Date()) {
   return {
     presencial: morningAndAfternoon(presencial, now),
     online: morningAndAfternoon(online, now),
+    presencialSlots: flattenFutureSlots(presencial, now),
+    onlineSlots: flattenFutureSlots(online, now),
   }
+}
+
+export async function loadBookingOffers(now = new Date()) {
+  const catalog = await loadBookingCatalog(now)
+  return { presencial: catalog.presencial, online: catalog.online }
 }
 
 /** Bloco para o prompt. Vazio se o Feegow não responder — a conversa segue. */

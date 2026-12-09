@@ -535,14 +535,21 @@ describe('enqueueAiReply — eligibility gates', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
-  it('skips when the per-conversation cap is reached', async () => {
+  it('hands off when the per-conversation cap is reached instead of going silent', async () => {
     h.state.conv = {
       assigned_agent_id: null,
       ai_autoreply_disabled: false,
       ai_reply_count: 3,
     }
     await enqueueAiReply(ARGS)
-    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('Já chamei nossa equipe'),
+      }),
+    )
+    const pause = h.state.convUpdates.find((u) => 'ai_autoreply_disabled' in u.payload)
+    expect(pause?.payload).toMatchObject({ ai_autoreply_disabled: true })
   })
 })
 
@@ -671,11 +678,15 @@ describe('runQueuedReply — generation pipeline', () => {
     expect(systemPrompt).toContain('Returns accepted within 30 days.')
   })
 
-  it('does not send when the atomic slot claim loses the race', async () => {
+  it('hands off when the atomic slot claim loses the race', async () => {
     h.state.slotClaim = false
     await runQueuedReply(queueRow())
     expect(h.generateReply).toHaveBeenCalledTimes(1)
-    expect(h.engineSendText).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('Já chamei nossa equipe'),
+      }),
+    )
     expect(h.state.deletedQueueRows).toContain('queue-row-1')
   })
 
@@ -734,34 +745,7 @@ describe('runQueuedReply — generation pipeline', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
-  it('reschedules the row when the provider fails, instead of dropping it', async () => {
-    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    h.generateReply.mockRejectedValue(
-      new AiError('timed out', { code: 'timeout', status: 504 }),
-    )
-    await runQueuedReply(queueRow())
-    expect(h.engineSendText).not.toHaveBeenCalled()
-    expect(h.state.deletedQueueRows).not.toContain('queue-row-1')
-    expect(h.state.requeueUpdates).toEqual([
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          status: 'pending',
-          claimed_at: null,
-          attempt_count: 1,
-          last_error: 'timed out',
-        }),
-        eqs: [
-          ['id', 'queue-row-1'],
-          ['status', 'processing'],
-        ],
-      }),
-    ])
-    err.mockRestore()
-    warn.mockRestore()
-  })
-
-  it('warns staff on the first Grok failure and again when it gives up', async () => {
+  it('hands the patient to a human when the provider fails, instead of going silent', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {})
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     h.loadAiConfig.mockResolvedValue(
@@ -770,20 +754,20 @@ describe('runQueuedReply — generation pipeline', () => {
     h.generateReply.mockRejectedValue(
       new AiError('timed out', { code: 'timeout', status: 504 }),
     )
-
     await runQueuedReply(queueRow())
-    expect(h.sendMessageToConversation).toHaveBeenCalledTimes(1)
-    expect(h.sendMessageToConversation.mock.calls[0][2].contentText).toContain(
-      'Instabilidade no atendimento automático',
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('Já chamei nossa equipe'),
+      }),
     )
-    expect(h.sendMessageToConversation.mock.calls[0][2].contentText).toContain('1 minuto')
-
-    h.sendMessageToConversation.mockClear()
-    await runQueuedReply(queueRow({ attempt_count: 5 }))
-    expect(h.sendMessageToConversation).toHaveBeenCalledTimes(1)
+    expect(h.state.deletedQueueRows).toContain('queue-row-1')
+    expect(h.state.requeueUpdates).toHaveLength(0)
+    const pause = h.state.convUpdates.find((u) => 'ai_autoreply_disabled' in u.payload)
+    expect(pause?.payload).toMatchObject({ ai_autoreply_disabled: true })
     expect(h.sendMessageToConversation.mock.calls[0][2].contentText).toContain(
-      'Atendimento automático desistiu',
+      'Precisa de um humano',
     )
+    expect(h.sendMessageToConversation.mock.calls[0][2].contentText).toContain('timed out')
     err.mockRestore()
     warn.mockRestore()
   })
