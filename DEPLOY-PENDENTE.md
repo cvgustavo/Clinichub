@@ -1,10 +1,9 @@
 # ⚠️ DEPLOY PENDENTE — Fase 0 (perfis de acesso) + Integração Feegow + Fase AI (Grok + debounce)
 
-> **Atualização 09/12/2026:** migration **066** já aplicada no Supabase.
-> Código novo no GitHub: `04d2680` (retry do Grok, aviso de instabilidade, `!ban`, `!reabordar`).
-> **Ainda falta na VM:** `git pull` + `npm run build` + `pm2 restart wacrm`, e conferir o cron
-> de `/api/ai-reply/cron` (sem ele o retry de 1 min / 5 min / 20 min / 1 h / 3 h não roda).
-> **Também falta:** `FEEGOW_TOKEN` no `.env.local` da VM e os smoke tests (seções 4, 5 e 6).
+> **Atualização 09/12/2026 (VM):** código `4d321d5` no ar (`npm run build` + `pm2 restart wacrm`).
+> Migration **066** aplicada. Cron `/api/ai-reply/cron` a cada minuto, segredo confere com o
+> `.env.local`, teste local `200` `{"processed":0,"requeued":0}` e `401` sem segredo.
+> `FEEGOW_TOKEN` está no `.env.local` da VM. **Ainda faltam** os smoke tests (seções 4, 5 e 6).
 > Não apagar este arquivo.
 >
 > **Este arquivo existe para lembrar o deploy PENDENTE (3 frentes: Fase 0 RBAC + Integração Feegow + Fase AI).**
@@ -21,7 +20,7 @@
 
 **Todas as migrations já foram aplicadas em produção** (`kjnpcrgfvwqyfpxmxioi`):
 061–065 em 07/12/2026 e **066 (retry da fila de IA) em 09/12/2026**. Nada mais a aplicar
-no banco. O próximo passo é só código na VM (`git pull` do `04d2680`) e o cron.
+no banco. Código `4d321d5` e o cron do retry já estão na VM (09/12/2026).
 
 **`FEEGOW_TOKEN` no `.env.local` da VM antes (ou junto) do rebuild** — sem ele, toda rota
 `/api/v1/feegow` responde `503 unavailable` e o alerta de token não tem o que mostrar.
@@ -63,20 +62,14 @@ reiniciar o app.
 
 - [x] SSH → `/home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br` (usuário `biomednutrologia-crm`, PM2, sem Docker)
 - [x] `git pull` de 07/12 — ficou em `206bca4`
-- [ ] **`git pull` de 09/12 — falta.** A VM ainda não tem `04d2680`. O `git pull` direto falhou com
-  `dubious ownership`. Rodar como o usuário do site:
-  ```bash
-  sudo -u biomednutrologia-crm -H git config --global --add safe.directory /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br
-  sudo -u biomednutrologia-crm -H git -C /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br pull
-  sudo -u biomednutrologia-crm -H bash -lc 'cd /home/biomednutrologia-crm/htdocs/crm.biomednutrologia.com.br && npm run build && pm2 restart wacrm'
-  ```
-  Conferir: `git rev-parse --short HEAD` → `04d2680`
-- [ ] Env na VM — conferir que TODOS existem no `.env.local` da VM:
+- [x] **`git pull` + build de 09/12 — feito.** HEAD `4d321d5`, `npm run build` e `pm2 restart wacrm`.
+  App local responde 307. O `dubious ownership` só aparece se o pull for feito com `sudo` de outro usuário.
+- [x] Env na VM — conferido em 09/12/2026:
   ```bash
   grep -E "NEXT_PUBLIC_APP_LOCALE|FEEGOW_TOKEN|AUTOMATION_CRON_SECRET" .env.local
   ```
   - [x] `NEXT_PUBLIC_APP_LOCALE=pt` (i18n é build-time — o rebuild de 07/12 já aplica as novas chaves)
-  - [ ] **`FEEGOW_TOKEN=` com o JWT do Feegow** — AUSENTE na VM e no `.env.local` deste Windows. Copiar do Mac, colar na VM e `pm2 restart wacrm` (não precisa rebuild; é runtime). Sem ele, `/api/v1/feegow` autenticado responde 503.
+  - [x] **`FEEGOW_TOKEN` presente** no `.env.local` da VM (não imprimir). Vence em 2027-03-06.
   - ⚠️ O token Feegow **vence em 2027-03-06** — anotar para rotacionar (o alerta da UI avisa 30 dias antes)
 - [x] Rebuild em 07/12/2026: `npm run build` + `pm2 restart wacrm` (package-lock não mudou desde 17/11, `npm ci` dispensado). App em `http://127.0.0.1:3000` responde 307; público `https://crm.biomednutrologia.com.br` responde 307.
 
@@ -84,7 +77,7 @@ reiniciar o app.
 
 - [x] Segredo criado em 07/12/2026 no `.env.local` da VM (`AUTOMATION_CRON_SECRET`; não estava definido — o endpoint respondia 503)
 - [x] `crontab -l` do usuário `biomednutrologia-crm` tem as linhas (domínio `https://crm.biomednutrologia.com.br`, fuso `America/Fortaleza`), incluindo as 3 da Fase AI (seção 6)
-- [x] Teste em 07/12/2026: com segredo → `200` (`{"processed":0,"expired":0,"requeued":0}`); sem segredo → `401`
+- [x] Teste em 09/12/2026, depois do restart com o código do retry: `/api/ai-reply/cron` local → `200` `{"processed":0,"requeued":0}`; sem segredo → `401`. Daemon `cron` ativo. A linha é `* * * * *` (é ela que dispara o retry de 1 min / 5 min / 20 min / 1 h / 3 h).
 
 ### 4. Smoke test em produção — Fase 0 (RBAC)
 
@@ -127,19 +120,14 @@ reiniciar o app.
 - [x] **Migrations 063 + 064 + 065 aplicadas** em produção (07/12/2026 — `supabase db push`
   concluído; verificação opcional na seção 1)
 - [x] **Código na VM (07/12):** `206bca4` no ar
-- [ ] **Código na VM (09/12):** pull + build + `pm2 restart wacrm` do `04d2680` (comandos na seção 2).
-  Sem isso não existem `!ban`, `!reabordar`, retry do Grok nem aviso de instabilidade.
-- [ ] **Cron do retry:** a linha de `/api/ai-reply/cron` já foi instalada em 07/12, mas só passa a
-  reenviar o Grok depois do restart com o código novo. Depois do `pm2 restart`, testar de novo:
-  ```bash
-  curl -i -H "x-cron-secret: SEU_SEGREDO" https://crm.biomednutrologia.com.br/api/ai-reply/cron
-  ```
-  Esperado: `200` com `processed` e `requeued`. 401/503 = segredo errado ou ausente.
+- [x] **Código na VM (09/12):** `4d321d5` no ar. Existem `!ban`, `!reabordar`, retry do Grok e aviso de instabilidade.
+- [x] **Cron do retry:** linha `* * * * *` de `/api/ai-reply/cron` instalada, segredo igual ao `.env.local`,
+  teste em 09/12/2026 → `200` `{"processed":0,"requeued":0}` (401 sem segredo).
 - [x] **Env na VM:** `AI_REPLY_DEBOUNCE_MS=3000`
 - [x] **Crontab:** +3 linhas instaladas (mesmo segredo). Testes locais em 07/12/2026: `/api/ai-reply/cron` → `{"processed":0,"requeued":0}`; `/api/feegow-reminders/cron` → `{"confirmed_sent":0,"nps_sent":0}`; `/api/ai-analyst/cron` → `{"reports_sent":0}`. Sem segredo, `/api/ai-reply/cron` público responde 401.
   ```
   * * * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/ai-reply/cron >/dev/null
-  0 9,13,17 * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/feegow-reminders/cron >/dev/null
+  15 * * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/feegow-reminders/cron >/dev/null
   0 8,20 * * * curl -sf -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/ai-analyst/cron >/dev/null
   ```
   Testes: cada `curl -i -H "x-cron-secret: SEU_SEGREDO" https://SEU_DOMINIO/api/...` → 200 (401/503 = segredo errado/ausente). O feegow-reminders responde `{"confirmed_sent":N,"nps_sent":N}`; o ai-analyst `{"reports_sent":N}`.
